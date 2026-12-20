@@ -5,257 +5,275 @@ defmodule Truestamp.Merkle.TreeTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Truestamp.Merkle.TestHelpers
+
+  require Truestamp.Merkle.Hash
+  require Truestamp.Merkle.Shape
+
   alias Truestamp.Merkle
-  alias Truestamp.Merkle.{Generators, RFC9162, Tree}
+  alias Truestamp.Merkle.{Generators, Hash, RFC9162, Shape}
 
-  @digest "a1b2c3d4e5f67890123456789012345678901234567890123456789012345678"
-
-  defp entry(key, digest \\ @digest), do: %{"key" => key, "hash" => digest}
+  @max max_size()
 
   describe "the RFC 9162 tree" do
-    test "every size from 0 to 300 has the root, depth and levels the RFC defines" do
+    test "every size from 0 to 300 has the root the RFC defines" do
+      all = RFC9162.leaves(300)
+
       for n <- 0..300 do
-        entries = RFC9162.entries(n)
-        tree = Merkle.new(entries)
-
-        assert Merkle.root(tree) == RFC9162.hex(RFC9162.mth(RFC9162.digests(entries))), "n=#{n}"
-
-        depth = if n <= 1, do: 0, else: Enum.find(1..10, &(Bitwise.bsl(1, &1) >= n))
-        assert tree.tree_depth == depth, "n=#{n}"
-
-        if n > 0 do
-          # No padding: the bottom level holds exactly the entries' leaves.
-          assert tuple_size(hd(tree.tree_levels)) == n
-          assert length(tree.tree_levels) == depth + 1
-        end
+        leaves = Enum.take(all, n)
+        tree = Merkle.new(leaves)
+        assert root_of(tree) == RFC9162.mth(leaves), "n=#{n}"
+        assert Merkle.size(tree) == n
       end
     end
 
-    test "a tree of 65,537 entries through new/1 has the RFC's root, depth and paths" do
-      entries = RFC9162.entries(65_537)
-      digests = RFC9162.digests(entries)
-      tree = Merkle.new(Enum.reverse(entries))
+    test "a tree of 65,537 leaves has the RFC's root and paths" do
+      leaves = for i <- 0..65_536, do: <<i::32>>
+      tree = Merkle.new(leaves)
+      rfc = RFC9162.tree(leaves)
+      assert root_of(tree) == RFC9162.root(rfc, 65_537)
 
-      assert Merkle.root(tree) == RFC9162.hex(RFC9162.mth(digests))
-      assert Merkle.size(tree) == 65_537
-      assert tree.tree_depth == 17
-
-      for m <- [0, 32_767, 65_535, 65_536] do
-        expected = Enum.map(RFC9162.path(m, digests), &RFC9162.hex/1)
-        entry = Enum.at(entries, m)
-        assert Merkle.proof(tree, entry["key"]).path == expected, "m=#{m}"
-      end
-    end
-
-    test "the depth ceiling is 40 levels: 2^40 entries fit, one more does not" do
-      for {count, depth} <- [
-            {0, 0},
-            {1, 0},
-            {2, 1},
-            {3, 2},
-            {65_537, 17},
-            {Bitwise.bsl(1, 40), 40}
-          ] do
-        assert Tree.depth!(count) == depth, "count=#{count}"
-      end
-
-      assert_raise ArgumentError, ~r/exceeds maximum 40/, fn ->
-        Tree.depth!(Bitwise.bsl(1, 40) + 1)
+      for m <- [0, 1, 32_768, 65_535, 65_536] do
+        assert {:ok, %{inclusion_path: path}} = Merkle.inclusion_proof(tree, m)
+        assert path == RFC9162.inclusion_path(rfc, m, 65_537)
       end
     end
 
     test "the empty tree's root is SHA-256 of no bytes" do
-      tree = Merkle.new([])
-      assert Merkle.root(tree) == RFC9162.hex(:crypto.hash(:sha256, <<>>))
-      assert tree.tree_depth == 0
-      assert Merkle.proof(tree, "any") == nil
+      assert root_of(Merkle.new([])) == :crypto.hash(:sha256, "")
+      assert root_of(Merkle.from_leaf_hashes([])) == Merkle.empty_root()
+      assert Merkle.size(Merkle.new([])) == 0
     end
 
-    test "a one-entry tree's root is its leaf hash, SHA-256(0x00 || digest)" do
-      tree = Merkle.new([entry("only")])
-      expected = RFC9162.sha256(<<0x00>> <> RFC9162.unhex(@digest))
-      assert Merkle.root(tree) == RFC9162.hex(expected)
+    test "a one-leaf tree's root is its leaf hash, SHA-256(0x00 || data)" do
+      assert root_of(Merkle.new(["a"])) == :crypto.hash(:sha256, <<0, ?a>>)
+      assert root_of(Merkle.new([""])) == :crypto.hash(:sha256, <<0>>)
     end
 
-    test "three entries: the third leaf is carried up and pairs with the first two's node" do
-      [a, b, c] = entries = RFC9162.entries(3)
-      [la, lb, lc] = Enum.map([a, b, c], &RFC9162.sha256(<<0x00>> <> RFC9162.unhex(&1["hash"])))
-      node = RFC9162.sha256(<<0x01>> <> la <> lb)
-      expected = RFC9162.sha256(<<0x01>> <> node <> lc)
-
-      assert Merkle.root(Merkle.new(entries)) == RFC9162.hex(expected)
+    test "three leaves: the third is carried up and pairs with the first two's node" do
+      [a, b, c] = Enum.map(["a", "b", "c"], &Merkle.leaf_hash/1)
+      expected = Merkle.node_hash(Merkle.node_hash(a, b), c)
+      assert root_of(Merkle.new(["a", "b", "c"])) == expected
     end
 
-    test "leaves and the index hold the entries in leaf order" do
-      tree = Merkle.new([entry("b", String.duplicate("b", 64)), entry("a")])
+    test "leaves stay in index order: the library never sorts" do
+      assert root_of(Merkle.new(["b", "a"])) != root_of(Merkle.new(["a", "b"]))
 
-      assert tree.leaves == [{"a", @digest}, {"b", String.duplicate("b", 64)}]
-      assert tree.leaf_index == %{"a" => 0, "b" => 1}
+      assert root_of(Merkle.new(["b", "a"])) ==
+               Merkle.node_hash(Merkle.leaf_hash("b"), Merkle.leaf_hash("a"))
     end
 
-    test "root/1 is 64 lowercase hex characters" do
-      assert Merkle.root(Merkle.new(RFC9162.entries(5))) =~ ~r/\A[0-9a-f]{64}\z/
+    test "repeated leaves are leaves like any other" do
+      tree = Merkle.new(["a", "a", "a"])
+      assert Merkle.size(tree) == 3
+
+      for m <- 0..2 do
+        {:ok, proof} = Merkle.inclusion_proof(tree, m)
+        assert Merkle.verify_inclusion("a", proof, Merkle.tree_head(tree))
+      end
+    end
+
+    test "leaf data of any length, from empty to 64 KiB" do
+      for size <- [0, 1, 31, 32, 33, 63, 64, 65, 4_096, 65_535, 65_536] do
+        data = :binary.copy(<<7>>, size)
+        assert root_of(Merkle.new([data])) == :crypto.hash(:sha256, [<<0>>, data])
+      end
+    end
+
+    property "from_leaf_hashes/1 over the leaf hashes builds the tree new/1 builds" do
+      check all(leaves <- Generators.leaves()) do
+        hashes = Enum.map(leaves, &Merkle.leaf_hash/1)
+        assert root_of(Merkle.from_leaf_hashes(hashes)) == root_of(Merkle.new(leaves))
+      end
     end
   end
 
-  describe "sorting" do
-    test "entries are sorted byte-wise by key: case, punctuation and digits as bytes" do
-      keys = ["b", "B", "A", "_x", "-x", ".x", "a", "a0", "10", "9"]
-      tree = Merkle.new(Enum.map(keys, &entry/1))
+  describe "root/2" do
+    test "gives the root of every prefix of a tree, from the tree and from a function" do
+      leaves = RFC9162.leaves(130)
+      tree = Merkle.new(leaves)
+      source = recording_source(leaves)
 
-      assert Enum.map(tree.leaves, &elem(&1, 0)) ==
-               ["-x", ".x", "10", "9", "A", "B", "_x", "a", "a0", "b"]
+      for size <- 0..130 do
+        expected = {:ok, RFC9162.mth(Enum.take(leaves, size))}
+        assert Merkle.root(tree, size) == expected, "size=#{size}"
+        assert Merkle.root(source, size) == expected, "size=#{size}"
+
+        # A function source is asked for exactly the subtrees root_subtrees/1 lists.
+        assert {:ok, asked()} == Merkle.root_subtrees(size), "size=#{size}"
+      end
     end
 
-    test "entries are always sorted: a reversed list gives the sorted list's root" do
-      entries = RFC9162.entries(5)
-      reversed = Enum.reverse(entries)
+    test "lists the subtrees it reads: right to left, none for the empty tree" do
+      assert Merkle.root_subtrees(0) == {:ok, []}
+      assert Merkle.root_subtrees(1) == {:ok, [{0, 0}]}
+      assert Merkle.root_subtrees(8) == {:ok, [{3, 0}]}
+      assert Merkle.root_subtrees(13) == {:ok, [{0, 12}, {2, 2}, {3, 0}]}
+      assert {:ok, subtrees} = Merkle.root_subtrees(@max)
+      assert length(subtrees) == 64
+      assert Merkle.root_subtrees(@max + 1) == {:error, :size_out_of_range}
+      assert Merkle.root_subtrees(-1) == {:error, :size_out_of_range}
 
-      assert Merkle.root(Merkle.new(reversed)) ==
-               RFC9162.hex(RFC9162.mth(RFC9162.digests(entries)))
-
-      # The reversed order would give another root if it were kept.
-      refute Merkle.root(Merkle.new(reversed)) ==
-               RFC9162.hex(RFC9162.mth(RFC9162.digests(reversed)))
+      for bad <- ["1", 1.0, nil] do
+        assert_raise FunctionClauseError, fn -> Merkle.root_subtrees(bad) end
+      end
     end
 
-    property "the root does not depend on the input order" do
+    test "refuses sizes a source cannot serve" do
+      tree = Merkle.new(["a", "b", "c"])
+      source = fn _subtree -> h("x") end
+
+      assert Merkle.root(tree, 4) == {:error, :size_out_of_range}
+      assert Merkle.root(tree, -1) == {:error, :size_out_of_range}
+      assert Merkle.root(source, @max + 1) == {:error, :size_out_of_range}
+      assert {:ok, <<_::256>>} = Merkle.root(source, @max)
+      assert Merkle.root(source, 0) == {:ok, Merkle.empty_root()}
+      assert Merkle.root(fn _ -> :nope end, 3) == {:error, :invalid_subtree_hash}
+      assert_raise RuntimeError, fn -> Merkle.root(fn _ -> raise "no tile" end, 3) end
+
+      for bad <- ["3", 3.0, nil] do
+        assert_raise FunctionClauseError, fn -> Merkle.root(tree, bad) end
+      end
+    end
+
+    property "a function source that returns anything: a result only if it never returned a non-hash" do
       check all(
-              entries <- list_of(Generators.entry(), min_length: 1, max_length: 40),
-              unique = Enum.uniq_by(entries, & &1["key"])
+              returned <- one_of([Generators.hash(), Generators.junk()]),
+              n <- integer(1..300),
+              i <- integer(0..299),
+              m <- integer(1..300),
+              max_runs: 1_000
             ) do
-        assert Merkle.root(Merkle.new(unique)) == Merkle.root(Merkle.new(Enum.shuffle(unique)))
+        {i, m} = {rem(i, n), min(m, n)}
+        source = fn _subtree -> returned end
+
+        for {result, {:ok, read}} <- [
+              {Merkle.root(source, n), Merkle.root_subtrees(n)},
+              {Merkle.inclusion_proof(source, i, n), Merkle.inclusion_subtrees(i, n)},
+              {Merkle.consistency_proof(source, m, n), Merkle.consistency_subtrees(m, n)}
+            ] do
+          if match?(<<_::256>>, returned) or read == [],
+            do: assert({:ok, _} = result),
+            else: assert(result == {:error, :invalid_subtree_hash})
+        end
+      end
+    end
+
+    test "raises for a source that is neither a tree nor a function of one argument" do
+      for bad <- [nil, %{}, [h("a")], fn -> h("a") end, fn _a, _b -> h("a") end] do
+        assert_raise FunctionClauseError, fn -> Merkle.root(bad, 1) end
+        assert_raise FunctionClauseError, fn -> Merkle.inclusion_proof(bad, 0, 1) end
+        assert_raise FunctionClauseError, fn -> Merkle.consistency_proof(bad, 1, 1) end
       end
     end
   end
 
-  describe "root/1, size/1 and proof/2" do
-    test "raise for anything but a tree built by new/1" do
-      lookalike = %{root_hash: <<0::256>>, leaf_index: %{}, tree_levels: [{<<0::256>>}]}
+  test "every subtree list is the RFC's: the subtrees of each range PATH and PROOF name" do
+    for n <- 0..130 do
+      assert Merkle.root_subtrees(n) == {:ok, RFC9162.subtrees({0, n})}, "n=#{n}"
 
-      for bad <- [lookalike, nil] do
-        assert_raise FunctionClauseError, fn -> Merkle.root(bad) end
+      for m <- 0..(n - 1)//1 do
+        expected = RFC9162.inclusion_subtrees(m, n)
+        assert Merkle.inclusion_subtrees(m, n) == {:ok, expected}, "m=#{m} n=#{n}"
+      end
+
+      for m <- 1..n//1 do
+        expected = RFC9162.consistency_subtrees(m, n)
+        assert Merkle.consistency_subtrees(m, n) == {:ok, expected}, "m=#{m} n=#{n}"
+      end
+    end
+  end
+
+  describe "construction refuses" do
+    test "leaf data that is not a proper list of binaries, naming the first bad element" do
+      for bad <- ["abc", ["a" | "b"], %{}, nil] do
+        assert_raise ArgumentError, ~r/leaf data must be a list/, fn -> Merkle.new(bad) end
+
+        assert_raise ArgumentError, ~r/leaf hashes must be a list/, fn ->
+          Merkle.from_leaf_hashes(bad)
+        end
+      end
+
+      assert_raise ArgumentError, ~r/leaf data at index 2 must be a binary/, fn ->
+        Merkle.new(["a", "b", :c, "d"])
+      end
+
+      assert_raise ArgumentError, ~r/at index 0/, fn -> Merkle.new([~c"a"]) end
+      assert_raise ArgumentError, ~r/at index 0/, fn -> Merkle.new([<<1::1>>]) end
+    end
+
+    test "leaf hashes that are not 32-byte binaries" do
+      assert_raise ArgumentError, ~r/leaf hashes at index 1 must be a 32-byte binary/, fn ->
+        Merkle.from_leaf_hashes([h("a"), "short", h("c")])
+      end
+
+      assert_raise ArgumentError, ~r/at index 0/, fn ->
+        Merkle.from_leaf_hashes([hex(h("a"))])
+      end
+    end
+
+    test "size/1 and tree_head/1 take only a tree" do
+      for bad <- [nil, %{size: 1, root: h("a")}, [h("a")]] do
         assert_raise FunctionClauseError, fn -> Merkle.size(bad) end
-        assert_raise FunctionClauseError, fn -> Merkle.proof(bad, "k") end
+        assert_raise FunctionClauseError, fn -> Merkle.tree_head(bad) end
+      end
+    end
+
+    test "a tree inspects as its size and root, not its levels" do
+      tree = Merkle.new(RFC9162.leaves(1000))
+      text = inspect(tree)
+
+      assert text =~ "size: 1000"
+      assert text =~ "root: "
+      refute text =~ "levels"
+    end
+  end
+
+  describe "hashing" do
+    test "leaf_hash/1, node_hash/2 and empty_root/0 are RFC 9162's, with their prefixes" do
+      assert Merkle.leaf_hash("") == :crypto.hash(:sha256, <<0>>)
+      assert Merkle.node_hash(h("l"), h("r")) == :crypto.hash(:sha256, [<<1>>, h("l"), h("r")])
+      assert Merkle.empty_root() == :crypto.hash(:sha256, "")
+
+      assert hex(Merkle.empty_root()) ==
+               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    end
+
+    test "node_hash/2 takes only two 32-byte hashes, and leaf_hash/1 only a binary" do
+      for {l, r} <- [{h("l"), "r"}, {nil, h("r")}, {hex(h("l")), h("r")}] do
+        assert_raise FunctionClauseError, fn -> Merkle.node_hash(l, r) end
+      end
+
+      for bad <- [:a, ~c"a", nil, <<1::1>>] do
+        assert_raise FunctionClauseError, fn -> Merkle.leaf_hash(bad) end
       end
     end
   end
 
-  describe "size/1" do
-    test "is the entry count, every proof's tree_size, and 0 for the empty tree" do
-      for n <- [0, 1, 2, 3, 7, 8, 9, 300] do
-        entries = RFC9162.entries(n)
-        tree = Merkle.new(entries)
-        assert Merkle.size(tree) == n
+  describe "the guards every check is built from" do
+    # Hash.hash?/1 and the Shape guards decide what is a hash and which sizes have a proof
+    # everywhere in the library.
 
-        for entry <- entries do
-          assert Merkle.proof(tree, entry["key"]).tree_size == n
-        end
-      end
-    end
-  end
+    test "a hash is a binary of exactly 32 bytes" do
+      for good <- [h("a"), :binary.copy(<<0>>, 32)], do: assert(Hash.hash?(good))
 
-  describe "entry rules" do
-    test "keys: 1 to 36 characters from letters, digits, . _ and -" do
-      assert %Merkle{} = Merkle.new([entry(String.duplicate("k", 36))])
-      assert %Merkle{} = Merkle.new([entry("A-z_0.9")])
-
-      assert_raise ArgumentError, ~r/Invalid key length/, fn ->
-        Merkle.new([entry(String.duplicate("k", 37))])
-      end
-
-      # One grapheme of a million bytes is refused by its size, without walking it.
-      huge = "a" <> String.duplicate("\u0301", 500_000)
-      {:reductions, before} = Process.info(self(), :reductions)
-      assert_raise ArgumentError, ~r/Invalid key length/, fn -> Merkle.new([entry(huge)]) end
-      {:reductions, later} = Process.info(self(), :reductions)
-      assert later - before < 100_000
-
-      for bad <- ["", "a b", "a/b", "é", "a\n"] do
-        assert_raise ArgumentError, ~r/Invalid key format/, fn -> Merkle.new([entry(bad)]) end
-      end
-
-      assert_raise ArgumentError, ~r/leading or trailing spaces/, fn ->
-        Merkle.new([entry(" a")])
-      end
-
-      assert_raise ArgumentError, ~r/Invalid key type/, fn -> Merkle.new([entry(:a)]) end
+      for bad <- ["", binary_part(h("a"), 0, 31), h("a") <> <<0>>, nil, 32, [h("a")]],
+          do: refute(Hash.hash?(bad))
     end
 
-    test "digests: exactly 64 lowercase hex characters" do
-      for bad <- [
-            String.upcase(@digest),
-            @digest <> "\n",
-            binary_part(@digest, 0, 63),
-            @digest <> "0",
-            "zz" <> binary_part(@digest, 2, 62),
-            "",
-            binary_part(@digest, 0, 62),
-            @digest <> "ab",
-            @digest <> @digest
-          ] do
-        assert_raise ArgumentError, ~r/Invalid hash format/, fn ->
-          Merkle.new([entry("a", bad)])
-        end
-      end
+    test "sizes are 64-bit, an index is below its size, and an old size is above 0 and at most the new" do
+      assert Shape.uint64?(0) and Shape.uint64?(@max)
+      refute Shape.uint64?(-1) or Shape.uint64?(@max + 1) or Shape.uint64?(1.0)
 
-      assert_raise ArgumentError, ~r/Invalid hash type/, fn -> Merkle.new([entry("a", 7)]) end
-    end
+      assert Shape.inclusion?(0, 1) and Shape.inclusion?(@max - 1, @max)
+      refute Shape.inclusion?(0, 0) or Shape.inclusion?(3, 3) or Shape.inclusion?(-1, 3)
+      refute Shape.inclusion?(0, @max + 1)
 
-    test "each key once: a repeated key raises, naming it, whether or not the digests agree" do
-      # The repeated key is neither first in the list nor first in key order, so the
-      # message has to name the key that actually repeats.
-      for second <- [@digest, String.duplicate("b", 64)] do
-        assert_raise ArgumentError, ~r/Duplicate key in input data: "zz"/, fn ->
-          Merkle.new([entry("b"), entry("zz"), entry("a"), entry("zz", second)])
-        end
-      end
-    end
+      assert Shape.consistency?(1, 1) and Shape.consistency?(3, 7) and
+               Shape.consistency?(@max, @max)
 
-    test "no key prefix or digest is reserved" do
-      zero_zero = RFC9162.hex(RFC9162.sha256(<<0, 0>>))
-      entries = [entry("__pad__0", zero_zero), entry("__PAD__1"), entry("b")]
-      tree = Merkle.new(entries)
-      root = Merkle.root(tree)
-
-      assert root == RFC9162.hex(RFC9162.mth(RFC9162.digests(Enum.sort_by(entries, & &1["key"]))))
-
-      for %{"key" => key, "hash" => digest} <- entries do
-        assert Merkle.verify(digest, Merkle.proof(tree, key), root)
-      end
-    end
-
-    test "two keys may share a digest, and each is provable" do
-      tree = Merkle.new([entry("a"), entry("b")])
-      root = Merkle.root(tree)
-
-      for key <- ["a", "b"] do
-        assert Merkle.verify(@digest, Merkle.proof(tree, key), root)
-      end
-    end
-
-    test "input that is not a list of entry maps" do
-      for bad <- [%{}, "entries", nil, [entry("a") | :tail]] do
-        assert_raise ArgumentError, ~r/Invalid input data/, fn -> Merkle.new(bad) end
-      end
-
-      # The message shows the input, improper tail included.
-      assert_raise ArgumentError, ~r/\| :tail\]/, fn -> Merkle.new([entry("a") | :tail]) end
-
-      for bad <- [
-            [:not_a_map],
-            [%{"key" => "a"}],
-            [%{"hash" => @digest}],
-            [%{key: "a", hash: @digest}]
-          ] do
-        assert_raise ArgumentError, ~r/Invalid input entry format/, fn -> Merkle.new(bad) end
-      end
-    end
-
-    test "every entry is checked, not just the first" do
-      assert_raise ArgumentError, ~r/Invalid hash format/, fn ->
-        Merkle.new([entry("a"), entry("b"), entry("c", "bad")])
-      end
+      refute Shape.consistency?(0, 3) or Shape.consistency?(4, 3) or
+               Shape.consistency?(1, @max + 1)
     end
   end
 end

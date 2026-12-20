@@ -196,12 +196,23 @@ type statement struct {
 	id   int64
 }
 
+// treeStatement is "the tree of size n1 and hash h1 is a prefix of the tree
+// of size n2 and hash h2", with 1 <= n1 < n2: what a consistency case encodes.
+type treeStatement struct {
+	n1 int64
+	h1 tlog.Hash
+	n2 int64
+	h2 tlog.Hash
+}
+
 // clientVerdicts maps each statement a replayed lookup settles to what
 // upstream requires, with the upstream lines that require it.
 type clientVerdicts struct {
-	valid   map[statement][]string
-	invalid map[statement][]string
-	checks  int // tlog calls made by the replay
+	valid       map[statement][]string
+	invalid     map[statement][]string
+	treeValid   map[treeStatement][]string
+	treeInvalid map[treeStatement][]string
+	checks      int // tlog calls made by the replay
 }
 
 func (v clientVerdicts) expectation(size int64, root tlog.Hash, id int64) (string, []string) {
@@ -215,9 +226,42 @@ func (v clientVerdicts) expectation(size int64, root tlog.Hash, id int64) (strin
 	return "none", nil
 }
 
+func (v clientVerdicts) treeExpectation(k treeStatement) (string, []string) {
+	if w, ok := v.treeValid[k]; ok {
+		return "valid", w
+	}
+	if w, ok := v.treeInvalid[k]; ok {
+		return "invalid", w
+	}
+	return "none", nil
+}
+
+// misbehaviorProof is what checkTrees prints after "proof of misbehavior:"
+// when it finds a fork (client.go:464-472): TreeHash(older.N) read through
+// the tiles of newer, then tlog.ProveTree(newer.N, older.N), printed only if
+// tlog.CheckTree accepts it for newer and that hash.
+func misbehaviorProof(ts *tileStore, older, newer tlog.Tree) (tlog.Hash, tlog.TreeProof, error) {
+	thr := tlog.TileHashReader(newer, ts)
+	h, err := tlog.TreeHash(older.N, thr)
+	if err != nil {
+		return h, nil, err
+	}
+	p, err := tlog.ProveTree(newer.N, older.N, thr)
+	if err != nil {
+		return h, nil, err
+	}
+	if err := tlog.CheckTree(p, newer.N, newer.Hash, older.N, h); err != nil {
+		return h, nil, fmt.Errorf("tlog.CheckTree refuses the proof of misbehavior: %v", err)
+	}
+	return h, p, nil
+}
+
 // replayClients runs every clientRun against src.
 func replayClients(src clientSource) (clientVerdicts, error) {
-	v := clientVerdicts{valid: map[statement][]string{}, invalid: map[statement][]string{}}
+	v := clientVerdicts{
+		valid: map[statement][]string{}, invalid: map[statement][]string{},
+		treeValid: map[treeStatement][]string{}, treeInvalid: map[treeStatement][]string{},
+	}
 	stores := map[clientLog]*tileStore{}
 	for log, leaves := range src.leaves {
 		ts, err := newTileStore(clientTileHeight, leaves)
@@ -282,7 +326,9 @@ func replayClients(src clientSource) (clientVerdicts, error) {
 				return v, fmt.Errorf("%s: %v", st.where, err)
 			}
 			// mergeLatest, client.go:389-404.
+			older, newer := resp, latest
 			if resp.N > latest.N {
+				older, newer = latest, resp
 				err = checkTrees(ts, latest, resp)
 				if err == nil {
 					latest = resp
@@ -291,14 +337,32 @@ func replayClients(src clientSource) (clientVerdicts, error) {
 				err = checkTrees(ts, resp, latest)
 			}
 			v.checks++
+			// Trees of different sizes, the older not empty: what checkTrees
+			// settles is a consistency statement.
+			tk := treeStatement{older.N, older.Hash, newer.N, newer.Hash}
+			between := older.N >= 1 && older.N < newer.N
 			if st.security {
 				if err != errSecurity {
 					return v, fmt.Errorf("%s: checkTrees gave %v, upstream requires ErrSecurity", st.where, err)
 				}
+				if !between {
+					return v, fmt.Errorf("%s: ErrSecurity between trees of size %d and %d", st.where, older.N, newer.N)
+				}
+				v.treeInvalid[tk] = append(v.treeInvalid[tk], "Client.mergeLatest's checkTrees returns ErrSecurity at "+st.where)
+				h, _, err := misbehaviorProof(ts, older, newer)
+				if err != nil {
+					return v, fmt.Errorf("%s: proof of misbehavior: %v", st.where, err)
+				}
+				v.checks += 3
+				mk := treeStatement{older.N, h, newer.N, newer.Hash}
+				v.treeValid[mk] = append(v.treeValid[mk], recordedMisbehavior+"checkTrees prints this proof only after tlog.CheckTree accepts it (sumdb/client.go:464-472), and the comment at client_test.go:134-138 records it as the output of the lookup at "+st.where+" (line 148 asserts its first line)")
 				continue
 			}
 			if err != nil {
 				return v, fmt.Errorf("%s: checkTrees: %v", st.where, err)
+			}
+			if between {
+				v.treeValid[tk] = append(v.treeValid[tk], "Client.mergeLatest's checkTrees at "+st.where)
 			}
 			leaves := src.leaves[st.respLog]
 			if st.id < 0 || st.id >= int64(len(leaves)) {
@@ -314,6 +378,35 @@ func replayClients(src clientSource) (clientVerdicts, error) {
 	}
 	return v, nil
 }
+
+// treeAssertionSuffix is appended to the name of a consistency case whose
+// expectation comes from a replayed lookup.
+func treeAssertionSuffix(expectation string, where []string) string {
+	var checks, other []string
+	for _, w := range where {
+		if c, ok := strings.CutPrefix(w, "Client.mergeLatest's checkTrees at "); ok {
+			checks = append(checks, c)
+		} else if r, ok := strings.CutPrefix(w, recordedMisbehavior); ok {
+			return "; upstream records it: " + r
+		} else {
+			other = append(other, w)
+		}
+	}
+	sort.Strings(checks)
+	var parts []string
+	if len(checks) > 0 {
+		parts = append(parts, "Client.mergeLatest's checkTrees (sumdb/client.go:389-404 and 430-442) requires TreeHash(tree_size_1), read through the tiles of this tree, to equal the older signed tree's hash in the lookups at "+strings.Join(checks, " and "))
+	}
+	parts = append(parts, other...)
+	if expectation == "invalid" {
+		return "; upstream asserts the rejection through sumdb.Client: " + strings.Join(parts, "; ")
+	}
+	return "; upstream asserts it through sumdb.Client: " + strings.Join(parts, "; ")
+}
+
+// recordedMisbehavior marks the replay's entry for the proof of misbehavior,
+// which upstream records rather than asserts.
+const recordedMisbehavior = "recorded: "
 
 // assertionSuffix is appended to the name of a case whose expectation comes
 // from a replayed lookup.

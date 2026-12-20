@@ -9,187 +9,54 @@
 //
 // In the truestamp-merkle-ex repository the program is
 // interop/go/production-logs/ and its fixture is
-// vectors/interop/production-logs.json. From the program directory:
-//
-//	go run . -fixtures ../../../vectors/interop/production-logs.json                               check the fixture
-//	go run . -fixtures ../../../vectors/interop/production-logs.json -write                        regenerate it, then check it
-//	go run . -fixtures ../../../vectors/interop/production-logs.json -ours ../../../vectors/merkle.json   also check the library's vectors
-//
-// -fixtures is required. Upstream data is vendored under testdata/ (see NOTICE)
-// and compiled in, so nothing outside this module directory is read except the
-// -fixtures and -ours paths. Success prints one OK line per check ("OK fixtures
-// ..." and, with -ours, "OK ours ..."); every problem is one line starting
-// "FAIL fixtures ", "FAIL ours " or "FAIL usage: ", and the exit status is 1.
+// vectors/interop/production-logs.json. With -ours it also checks the
+// library's own vectors with transparency-dev/merkle v0.0.2 (ours.go). Its
+// command line and result lines are ours.Main's, with the ID
+// production-logs@<version>, the fixture's version with its spaces replaced by
+// "+". Upstream data is vendored under testdata/ (see NOTICE) and compiled in,
+// so nothing outside this module directory is read except the -fixtures and
+// -ours paths.
 package main
 
 import (
-	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"os"
 	"strings"
+
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
-// moduleName names this check on its OK and FAIL lines, as
-// moduleName@version with the spaces of the version string replaced by "+".
-const moduleName = "production-logs"
-
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	id := "production-logs@" + strings.ReplaceAll(version, " ", "+")
+	ours.Main(ours.Program{Name: "production-logs", ID: id, Fixtures: checkFixtures, Ours: checkOurs})
 }
 
-const usage = `usage: go run . -fixtures <path> [-write] [-ours <path>]
-  -fixtures <path>  the fixture file, vectors/interop/production-logs.json (required)
-  -write            regenerate the fixture file from the vendored upstream data, then check it
-  -ours <path>      also check the library's vectors/merkle.json with transparency-dev/merkle
-`
-
-// label is moduleName@version with no spaces.
-func label(version string) string {
-	return moduleName + "@" + strings.ReplaceAll(version, " ", "+")
-}
-
-// oneLine keeps every FAIL message on a single line (transparency-dev/merkle's
-// root-mismatch error spans several).
-func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-// pathFlag is a string flag that must be given a non-empty value, at most once.
-type pathFlag struct {
-	value string
-	set   bool
-}
-
-func (p *pathFlag) String() string { return p.value }
-
-func (p *pathFlag) Set(s string) error {
-	switch {
-	case p.set:
-		return errors.New("given more than once")
-	case s == "":
-		return errors.New("needs a non-empty path")
-	}
-	p.value, p.set = s, true
-	return nil
-}
-
-func run(args []string, stdout, stderr io.Writer) (code int) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintln(stdout, "FAIL usage: internal error:", oneLine(fmt.Sprint(r)))
-			code = 1
+// checkFixtures regenerates the file from the vendored upstream data, writing it to
+// path first with write, then re-derives every value in the file at path.
+func checkFixtures(path string, write bool) (string, []string) {
+	var wrong []string
+	for _, m := range linked {
+		if err := ours.Linked(m.path, m.version); err != nil {
+			wrong = append(wrong, err.Error())
 		}
-	}()
-
-	fl := flag.NewFlagSet(moduleName, flag.ContinueOnError)
-	fl.SetOutput(io.Discard)
-	var fixtures, ours pathFlag
-	fl.Var(&fixtures, "fixtures", "")
-	fl.Var(&ours, "ours", "")
-	write := fl.Bool("write", false, "")
-	if err := fl.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(stderr, usage)
-			return 0
-		}
-		fmt.Fprintln(stdout, "FAIL usage:", oneLine(err.Error()))
-		return 1
 	}
-	if fl.NArg() > 0 {
-		fmt.Fprintln(stdout, "FAIL usage:", oneLine(fmt.Sprintf("unexpected argument %q (flags only)", fl.Arg(0))))
-		return 1
+	if len(wrong) > 0 {
+		return "", wrong
 	}
-	if !fixtures.set {
-		fmt.Fprintln(stdout, "FAIL usage: -fixtures <path> is required")
-		return 1
-	}
-
-	ok := phase(stdout, "fixtures", func(w io.Writer) bool { return checkFixtureFile(fixtures.value, *write, w) })
-	if ours.set {
-		ok = phase(stdout, "ours", func(w io.Writer) bool { return checkOursFile(ours.value, w) }) && ok
-	}
-	if !ok {
-		return 1
-	}
-	return 0
-}
-
-// phase runs one check and turns an unexpected panic into a single
-// "FAIL <name> internal error" line.
-func phase(out io.Writer, name string, check func(io.Writer) bool) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintf(out, "FAIL %s internal error: %s\n", name, oneLine(fmt.Sprint(r)))
-			ok = false
-		}
-	}()
-	return check(out)
-}
-
-// checkFixtureFile is the fixture check: regenerate the file from the vendored
-// upstream data (writing it with -write), then re-derive every value in it and
-// require it to equal the regenerated bytes. It prints one OK line or FAIL lines.
-func checkFixtureFile(fixturesPath string, write bool, out io.Writer) bool {
-	failLine := func(msg string) { fmt.Fprintln(out, "FAIL fixtures", oneLine(msg)) }
 	regenerated, b := buildBytes()
 	if regenerated == nil {
-		for _, e := range b.errs {
-			failLine("upstream: " + e)
+		for i, e := range b.errs {
+			b.errs[i] = "upstream: " + e
 		}
-		return false
+		return "", b.errs
 	}
-	if write {
-		if err := os.WriteFile(fixturesPath, regenerated, 0o644); err != nil {
-			failLine("write: " + err.Error())
-			return false
-		}
+	var f Fixture
+	raw, problems := ours.ReadFixture(path, regenerated, write, 1_500_000, &f)
+	if raw == nil {
+		return "", problems
 	}
-
-	raw, err := os.ReadFile(fixturesPath)
-	if err != nil {
-		failLine("read: " + err.Error())
-		return false
-	}
-	f, err := parseFixture(raw)
-	if err != nil {
-		failLine("parse: " + err.Error())
-		return false
-	}
-
 	c := &checker{}
-	c.checkFixture(f)
-	if string(raw) != string(regenerated) {
-		c.fail("the file differs from the one regenerated from the vendored upstream data (run with -write to regenerate)")
-	}
-	if len(raw) > 1500000 {
-		c.fail("the file is %d bytes, over the 1.5 MB budget", len(raw))
-	}
-
-	if len(c.errs) > 0 {
-		for _, e := range c.errs {
-			failLine(e)
-		}
-		return false
-	}
-	fmt.Fprintf(out, "OK fixtures %s: %d hash checks, %d trees (%d leaves, %d leaf proofs), %d inclusion (%d valid, %d invalid; %d published, %d generated; upstream asserts %d valid, %d invalid), %d rfc9162 overrides, %d discrepancies, %d upstream literal checks\n",
-		label(f.Version), c.hashChecks, c.trees, c.treeLeaves, c.treeProofs, c.inclusion, c.valid, c.invalid,
-		c.published, c.generated, c.upstreamValid, c.upstreamInvalid, c.overrides, len(f.Discrepancies), b.literalChecks)
-	return true
-}
-
-// checkOursFile is the -ours check of the library's vectors/merkle.json. It
-// prints one OK line or FAIL lines.
-func checkOursFile(oursPath string, out io.Writer) bool {
-	raw, err := os.ReadFile(oursPath)
-	if err != nil {
-		fmt.Fprintln(out, "FAIL ours", oneLine("read: "+err.Error()))
-		return false
-	}
-	lines, ok := checkOurs(raw)
-	for _, l := range lines {
-		fmt.Fprintln(out, l)
-	}
-	return ok
+	c.checkFixture(&f)
+	return fmt.Sprintf("%d hash checks, %d trees (%d leaves, %d leaf proofs), %d inclusion (%d valid, %d invalid; %d published, %d generated; upstream asserts %d valid, %d invalid), %d rfc9162 overrides, %d discrepancies, %d upstream literal checks",
+		c.hashChecks, c.trees, c.treeLeaves, c.treeProofs, c.inclusion, c.valid, c.invalid,
+		c.published, c.generated, c.upstreamValid, c.upstreamInvalid, c.overrides, len(f.Discrepancies), b.literalChecks), append(problems, c.errs...)
 }

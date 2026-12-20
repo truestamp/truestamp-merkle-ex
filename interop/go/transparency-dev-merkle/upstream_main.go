@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Contains code and literals copied from
-// github.com/transparency-dev/merkle@v0.0.3-0.20260921095310-fbbcd741c3d1
-// (main branch, commit fbbcd741c3d1, untagged; Apache-2.0, Copyright Google
-// LLC): testonly/vectors_test.go and testonly/tree.go. The upstream license
-// is vendored as LICENSE-transparency-dev-merkle; see NOTICE.
+// github.com/transparency-dev/merkle@v0.0.3-0.20261202192759-29b90f24a06d
+// (main branch, commit 29b90f24a06d, untagged, the version under test;
+// Apache-2.0, Copyright Google LLC): testonly/vectors_test.go and
+// testonly/tree.go. The upstream license is vendored as
+// LICENSE-transparency-dev-merkle; see NOTICE.
 
 package main
 
@@ -17,7 +18,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// testonly/vectors_test.go (main fbbcd741c3d1)
+// testonly/vectors_test.go (the pin)
 //
 // Lines 26-30: these tests reproduce the accumulated test vectors of the
 // "Subtree Test Vectors" appendix of draft-ietf-plants-merkle-tree-certs:
@@ -25,16 +26,16 @@ import (
 // algorithm over every valid input into one rolling SHA-256 and compare it
 // with the value published in the draft.
 //
-// The implementation pinned here (v0.0.2) predates the subtree API
-// (testonly.Tree.SubtreeHashAt, SubtreeInclusionProof, proof.SubtreeInclusion),
-// so the loops below take the two tree methods as parameters. check.go passes
-// the RFC 9162 section 2.1 reading of a subtree [start, end): MTH(D[start:end])
-// and PATH(index - start, D[start:end]), computed once with the
-// implementation (testonly.Tree over the leaf range) and once with the
-// verbatim reference functions on crypto/sha256, and requires both published
-// digests from both. Only the start = 0 rows are ordinary RFC 9162 tree
-// hashes and inclusion proofs; the start > 0 rows are the draft's subtree
-// semantics and are used here only inside the digests.
+// The loops below take the two tree methods as parameters. check.go passes
+// three readings of a subtree [start, end) and requires both published
+// digests from each: the implementation's own subtree API
+// (testonly.Tree.SubtreeHashAt and SubtreeInclusionProof, which is what the
+// upstream tests call), and the RFC 9162 section 2.1 reading, MTH(D[start:end])
+// and PATH(index - start, D[start:end]), computed with the implementation
+// (testonly.Tree over the leaf range) and with the verbatim reference
+// functions on crypto/sha256. Only the start = 0 rows are ordinary RFC 9162
+// tree hashes and inclusion proofs; the start > 0 rows are the draft's
+// subtree semantics and are used here only inside the digests.
 // ---------------------------------------------------------------------------
 
 // subtreeVectorMax is testonly/vectors_test.go:32.
@@ -129,7 +130,7 @@ func subtreeInclusionProofVectorsDigest(subtreeInclusionProof func(index, start,
 }
 
 // ---------------------------------------------------------------------------
-// testonly/tree.go (main fbbcd741c3d1), lines 162-198, verbatim.
+// testonly/tree.go (the pin), lines 162-198, verbatim.
 // ---------------------------------------------------------------------------
 
 // isSubtreeValid returns whether a subtree covers a valid range.

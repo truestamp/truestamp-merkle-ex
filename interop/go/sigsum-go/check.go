@@ -6,12 +6,11 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 	"sigsum.org/sigsum-go/pkg/crypto"
 	"sigsum.org/sigsum-go/pkg/merkle"
 	"sigsum.org/sigsum-go/pkg/policy"
@@ -45,34 +44,35 @@ func ruleData(r *LeafDataRule, i uint64) ([]byte, error) {
 	return nil, fmt.Errorf("unknown leaf_data_rule encoding %q", r.Encoding)
 }
 
-// checkedTree is a tree of the file that passed its checks, and the
-// implementation's audit path for each of its leaves: merkle.Tree.ProveInclusion,
-// or sigsumPath for a tree with duplicate leaves.
+// checkedTree is a tree of the file that passed its checks, its root at every
+// size, and the implementation's proofs in it: merkle.Tree.ProveInclusion and
+// ProveConsistency, or sigsumPath and sigsumProof for a tree with duplicate
+// leaves.
 type checkedTree struct {
-	leaves []crypto.Hash
-	prove  func(index, size uint64) ([]crypto.Hash, error)
+	leaves    []crypto.Hash
+	prefix    []crypto.Hash
+	prove     func(index, size uint64) ([]crypto.Hash, error)
+	proveCons func(size1, size2 uint64) ([]crypto.Hash, error)
 }
 
-// check verifies the file entry by entry with sigsum-go's own functions,
-// re-runs the upstream assertions, and finally requires the file to be
-// byte-identical to what build() regenerates.
-func check(path string) (string, []string) {
-	var fails []string
-	failf := func(format string, args ...any) { fails = append(fails, fmt.Sprintf(format, args...)) }
-
-	raw, err := os.ReadFile(path)
+// checkFixtures builds the fixture, writes it to path first with write, and checks
+// the file at path: entry by entry with sigsum-go's own functions, with the
+// upstream assertions re-run, and byte for byte against the build.
+func checkFixtures(path string, write bool) (string, []string) {
+	if err := ours.Linked(implementation, version); err != nil {
+		return "", []string{err.Error()}
+	}
+	built, err := build()
 	if err != nil {
-		return "", []string{fmt.Sprintf("read %s: %v", path, err)}
+		return "", []string{"build: " + err.Error()}
 	}
 	var f Fixture
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return "", []string{fmt.Sprintf("decode %s: %v", path, err)}
+	raw, fails := ours.ReadFixture(path, ours.Encode(built), write, maxFixtureBytes, &f)
+	if raw == nil {
+		return "", fails
 	}
-	if dec.More() {
-		failf("trailing data after the JSON object")
-	}
+	failf := func(format string, args ...any) { fails = append(fails, fmt.Sprintf(format, args...)) }
+
 	if f.Implementation != implementation || f.Version != version || f.License != license {
 		failf("header is %q %q %q, want %q %q %q", f.Implementation, f.Version, f.License, implementation, version, license)
 	}
@@ -132,7 +132,7 @@ func check(path string) (string, []string) {
 			if merkle.HashLeafNode(in) != want {
 				failf("hash_check %q: merkle.HashLeafNode(input) = %s, file says %s", c.Name, hh(merkle.HashLeafNode(in)), c.Hash)
 			}
-			if refLeaf(in) != h32(want) {
+			if refLeaf(in) != want {
 				failf("hash_check %q: RFC 9162 leaf hash disagrees", c.Name)
 			}
 			leafChecks++
@@ -150,7 +150,7 @@ func check(path string) (string, []string) {
 			if merkle.HashInteriorNode(&l, &r) != want {
 				failf("hash_check %q: merkle.HashInteriorNode(left, right) = %s, file says %s", c.Name, hh(merkle.HashInteriorNode(&l, &r)), c.Hash)
 			}
-			if refNode(h32(l), h32(r)) != h32(want) {
+			if refNode(l, r) != want {
 				failf("hash_check %q: RFC 9162 node hash disagrees", c.Name)
 			}
 			nodeChecks++
@@ -161,7 +161,7 @@ func check(path string) (string, []string) {
 
 	// trees
 	trees := map[string]*checkedTree{}
-	treePaths, dupTrees := 0, 0
+	treePaths, treeConsPaths, dupTrees := 0, 0, 0
 	for _, t := range f.Trees {
 		count(t.Name, "tree")
 		var leaves []crypto.Hash
@@ -236,6 +236,8 @@ func check(path string) (string, []string) {
 				failf("tree %q: merkle.Tree root %s, file says %s", t.Name, hh(tr.GetRootHash()), t.Root)
 			}
 			ct.prove = tr.ProveInclusion
+			ct.proveCons = tr.ProveConsistency
+			ct.prefix = prefixRoots(leaves)
 		} else {
 			// merkle.Tree cannot hold this tree: AddLeafHash refuses the
 			// first repeated leaf hash (pkg/merkle/tree.go:64-68).
@@ -261,9 +263,23 @@ func check(path string) (string, []string) {
 				}
 				return sigsumPath(int(index), leaves), nil
 			}
+			// As merkle.Tree.ProveConsistency (tree.go:201-209): the empty
+			// proof from size 0.
+			ct.proveCons = func(size1, size2 uint64) ([]crypto.Hash, error) {
+				if size1 > size2 || size2 != uint64(len(leaves)) {
+					return nil, fmt.Errorf("size1 %d, size2 %d, tree %d", size1, size2, len(leaves))
+				}
+				if size1 == 0 {
+					return []crypto.Hash{}, nil
+				}
+				return sigsumProof(int(size1), leaves), nil
+			}
+			for m := 0; m <= len(leaves); m++ {
+				ct.prefix = append(ct.prefix, sigsumMTH(leaves[:m]))
+			}
 			dupTrees++
 		}
-		if refMTH(toH32s(leaves)) != h32(root) {
+		if refMTH(leaves) != root {
 			failf("tree %q: RFC 9162 MTH disagrees", t.Name)
 		}
 		for i := range leaves {
@@ -275,10 +291,25 @@ func check(path string) (string, []string) {
 			if !verify(leaves[i], uint64(i), t.TreeSize, root, p) {
 				failf("tree %q: merkle.VerifyInclusion rejects the path of leaf %d", t.Name, i)
 			}
-			if !slices.Equal(toH32s(p), refPath(i, toH32s(leaves))) {
+			if !slices.Equal(p, refPath(i, leaves)) {
 				failf("tree %q: the path of leaf %d is not RFC 9162 PATH", t.Name, i)
 			}
 			treePaths++
+		}
+		for m := range leaves {
+			size1 := uint64(m + 1)
+			p, err := ct.proveCons(size1, t.TreeSize)
+			if err != nil {
+				failf("tree %q: proving consistency from size %d: %v", t.Name, size1, err)
+				continue
+			}
+			if err := consistencyError(size1, t.TreeSize, ct.prefix[size1], root, p); err != nil {
+				failf("tree %q: merkle.VerifyConsistency rejects the proof from size %d: %v", t.Name, size1, err)
+			}
+			if !slices.Equal(p, refProof(int(size1), leaves)) {
+				failf("tree %q: the consistency proof from size %d is not RFC 9162 PROOF", t.Name, size1)
+			}
+			treeConsPaths++
 		}
 		trees[fmt.Sprintf("%s/%d", t.Root, t.TreeSize)] = ct
 	}
@@ -291,7 +322,7 @@ func check(path string) (string, []string) {
 		if strings.HasPrefix(c.Name, ivPrefix) && c.UpstreamExpectation == "valid" {
 			ivPairs++
 		}
-		if strings.HasPrefix(c.Name, "generated: probe ") {
+		if strings.HasPrefix(c.Name, probePrefix) {
 			probeCount++
 		}
 		if strings.HasPrefix(c.Name, dupPrefix) {
@@ -330,7 +361,7 @@ func check(path string) (string, []string) {
 		} else {
 			invalid++
 		}
-		ref := refVerify(h32(leaf), c.LeafIndex, c.TreeSize, h32(root), toH32s(path))
+		ref := refVerify(leaf, c.LeafIndex, c.TreeSize, root, path)
 		if c.RFC9162Valid != nil {
 			if ref != *c.RFC9162Valid || *c.RFC9162Valid == c.Valid {
 				failf("inclusion %q: rfc9162_valid %v, but RFC 9162 2.1.3.2 says %v and valid is %v", c.Name, *c.RFC9162Valid, ref, c.Valid)
@@ -360,47 +391,90 @@ func check(path string) (string, []string) {
 		}
 	}
 
+	// consistency
+	cValid, cInvalid, cProverChecked, cvPairs, cProbes, cDup, cRFC := 0, 0, 0, 0, 0, 0, 0
+	for _, c := range f.Consistency {
+		count(c.Name, "consistency")
+		if strings.HasPrefix(c.Name, cvPrefix) && c.UpstreamExpectation == "valid" {
+			cvPairs++
+		}
+		if strings.HasPrefix(c.Name, probePrefix) {
+			cProbes++
+		}
+		if strings.HasPrefix(c.Name, dupPrefix) {
+			cDup++
+		}
+		root1, err1 := decodeHash(c.Root1)
+		root2, err2 := decodeHash(c.Root2)
+		if err1 != nil || err2 != nil {
+			failf("consistency %q: root_1/root_2: %v %v", c.Name, err1, err2)
+			continue
+		}
+		if c.Path == nil {
+			failf("consistency %q: path is null", c.Name)
+			continue
+		}
+		path := []crypto.Hash{}
+		bad := false
+		for _, s := range c.Path {
+			h, err := decodeHash(s)
+			if err != nil {
+				failf("consistency %q: path: %v", c.Name, err)
+				bad = true
+				break
+			}
+			path = append(path, h)
+		}
+		if bad {
+			continue
+		}
+		got := verifyConsistency(c.TreeSize1, c.TreeSize2, root1, root2, path)
+		if got != c.Valid {
+			failf("consistency %q: merkle.VerifyConsistency says %v, file says %v", c.Name, got, c.Valid)
+		}
+		if got {
+			cValid++
+		} else {
+			cInvalid++
+		}
+		ref := refVerifyConsistency(c.TreeSize1, c.TreeSize2, root1, root2, path)
+		if c.RFC9162Valid != nil {
+			if ref != *c.RFC9162Valid || *c.RFC9162Valid == c.Valid {
+				failf("consistency %q: rfc9162_valid %v, but RFC 9162 2.1.4.2 says %v and valid is %v", c.Name, *c.RFC9162Valid, ref, c.Valid)
+			}
+			cRFC++
+		} else if ref != c.Valid {
+			failf("consistency %q: RFC 9162 2.1.4.2 says %v, valid is %v and rfc9162_valid is missing", c.Name, ref, c.Valid)
+		}
+		switch c.UpstreamExpectation {
+		case "none":
+		case "valid", "invalid":
+			if (c.UpstreamExpectation == "valid") != got && !strings.Contains(disc, c.Name) {
+				failf("consistency %q: upstream expects %s but the verifier says %v, and discrepancies does not name it", c.Name, c.UpstreamExpectation, got)
+			}
+		default:
+			failf("consistency %q: upstream_expectation %q", c.Name, c.UpstreamExpectation)
+		}
+		if got {
+			if ct, ok := trees[fmt.Sprintf("%s/%d", c.Root2, c.TreeSize2)]; ok {
+				if c.TreeSize1 > c.TreeSize2 || ct.prefix[c.TreeSize1] != root1 {
+					failf("consistency %q: root_1 is not the root at size %d of the file's tree with root_2", c.Name, c.TreeSize1)
+				} else if p, err := ct.proveCons(c.TreeSize1, c.TreeSize2); err != nil || !slices.Equal(p, path) {
+					failf("consistency %q: path is not the tree's own proof from size %d to %d (%v)", c.Name, c.TreeSize1, c.TreeSize2, err)
+				} else {
+					cProverChecked++
+				}
+			}
+		}
+	}
+
 	// Upstream assertions, deviations and RFC 9162 conformance.
 	ua, uaFails := upstreamAssertions()
 	fails = append(fails, uaFails...)
 
-	// The file must be exactly what build() regenerates.
-	identical := false
-	if want, err := build(); err != nil {
-		failf("build: %v", err)
-	} else if wb, err := marshal(want); err != nil {
-		failf("marshal: %v", err)
-	} else if !bytes.Equal(wb, raw) {
-		gl, wl := strings.Split(string(raw), "\n"), strings.Split(string(wb), "\n")
-		located := false
-		for i := 0; i < len(gl) || i < len(wl); i++ {
-			var g, w string
-			if i < len(gl) {
-				g = gl[i]
-			}
-			if i < len(wl) {
-				w = wl[i]
-			}
-			if g != w {
-				col := 0
-				for col < len(g) && col < len(w) && g[col] == w[col] {
-					col++
-				}
-				from := max(0, col-40)
-				failf("file differs from the regenerated fixture at line %d, byte %d: the file has %.100q, -write would write %.100q", i+1, col+1, g[from:], w[from:])
-				located = true
-				break
-			}
-		}
-		if !located {
-			failf("file differs from the regenerated fixture only in its line endings: %d bytes, -write would write %d", len(raw), len(wb))
-		}
-	} else {
-		identical = true
-	}
-
-	summary := fmt.Sprintf("empty_root 1, hash_checks %d (leaf %d, node %d), trees %d (every leaf re-proved: %d paths; duplicate-leaf trees %d), inclusion %d (valid %d, invalid %d; TestInclusionValid %d of 5050 pairs, probes %d, duplicate-leaf tree %d; %d valid paths equal the tree's own path), published %d, generated %d; RFC 9162 reference agrees on every case; %s; file byte-identical to regeneration: %v",
-		len(f.HashChecks), leafChecks, nodeChecks, len(f.Trees), treePaths, dupTrees, len(f.Inclusion), valid, invalid, ivPairs, probeCount, dupCases, proverChecked, published, generated, ua, identical)
+	summary := fmt.Sprintf("empty_root 1, hash_checks %d (leaf %d, node %d), trees %d (every leaf re-proved: %d paths; every size re-proved consistent: %d proofs; duplicate-leaf trees %d), inclusion %d (valid %d, invalid %d; TestInclusionValid %d of 5050 pairs, probes %d, duplicate-leaf tree %d; %d valid paths equal the tree's own path), consistency %d (valid %d, invalid %d, %d with rfc9162_valid; TestConsistencyValid %d of 5151 pairs, probes %d, duplicate-leaf tree %d; %d valid paths equal the tree's own proof), published %d, generated %d, %d bytes; RFC 9162 reference agrees with every verdict or its rfc9162_valid; %s; file byte-identical to regeneration",
+		len(f.HashChecks), leafChecks, nodeChecks, len(f.Trees), treePaths, treeConsPaths, dupTrees, len(f.Inclusion), valid, invalid, ivPairs, probeCount, dupCases, proverChecked,
+		len(f.Consistency), cValid, cInvalid, cRFC, cvPairs, cProbes, cDup, cProverChecked, published, generated, len(raw), ua)
 	return summary, fails
 }
 
@@ -566,7 +640,7 @@ func upstreamAssertions() (string, []string) {
 	nv, nc := 0, 0
 	for _, c := range cases {
 		got := verify(c.leaf, uint64(c.i), uint64(c.n), c.root, c.proof)
-		ref := refVerify(h32(c.leaf), uint64(c.i), uint64(c.n), h32(c.root), toH32s(c.proof))
+		ref := refVerify(c.leaf, uint64(c.i), uint64(c.n), c.root, c.proof)
 		wantValid := c.bitToFlip < 0
 		if got != wantValid || ref != wantValid {
 			failf("TestInclusionValid i=%d n=%d flip=%d/%d: sigsum %v, RFC 9162 %v, upstream wants %v", c.i, c.n, c.bitToFlip, c.target, got, ref, wantValid)
@@ -579,6 +653,44 @@ func upstreamAssertions() (string, []string) {
 	}
 	if nv != 5050 || nc != 5050 {
 		failf("TestInclusionValid: %d proofs and %d corruptions, want 5050 each", nv, nc)
+	}
+
+	// TestConsistency (tree_test.go:256-298), its body copied unchanged into
+	// upstream.go.
+	fails = append(fails, runUpstreamTest("TestConsistency", testConsistency)...)
+
+	// TestConsistencyValid, all 5151 proofs and every corruption upstream
+	// makes. RFC 9162 agrees with each verdict but those of the 101 proofs from
+	// size 0, which sigsum accepts and RFC 9162 does not define.
+	ccases, cerrs := materializeConsistencyValid()
+	for _, e := range cerrs {
+		failf("TestConsistencyValid: %s", strings.TrimSpace(e))
+	}
+	cv, cc, fromZero := 0, 0, 0
+	for _, c := range ccases {
+		got := verifyConsistency(uint64(c.m), uint64(c.n), c.oldRoot, c.newRoot, c.proof)
+		ref := refVerifyConsistency(uint64(c.m), uint64(c.n), c.oldRoot, c.newRoot, c.proof)
+		wantValid := c.bitToFlip < 0
+		if got != wantValid {
+			failf("TestConsistencyValid m=%d n=%d flip=%d/%d: sigsum %v, upstream wants %v", c.m, c.n, c.bitToFlip, c.target, got, wantValid)
+		}
+		switch {
+		case c.m == 0 && wantValid:
+			if ref {
+				failf("TestConsistencyValid m=0 n=%d: the RFC 9162 reference accepts a proof from size 0", c.n)
+			}
+			fromZero++
+		case ref != wantValid:
+			failf("TestConsistencyValid m=%d n=%d flip=%d/%d: RFC 9162 %v, upstream wants %v", c.m, c.n, c.bitToFlip, c.target, ref, wantValid)
+		}
+		if wantValid {
+			cv++
+		} else {
+			cc++
+		}
+	}
+	if cv != 5151 || fromZero != 101 || cc == 0 {
+		failf("TestConsistencyValid: %d proofs (%d from size 0) and %d corruptions, want 5151 (101) and some", cv, fromZero, cc)
 	}
 
 	// Deviation: merkle.Tree refuses a duplicate leaf hash.
@@ -600,7 +712,7 @@ func upstreamAssertions() (string, []string) {
 		if n > 0 {
 			big.AddLeafHash(&leaves[n-1])
 		}
-		if h32(big.GetRootHash()) != refMTH(toH32s(leaves[:n])) {
+		if big.GetRootHash() != refMTH(leaves[:n]) {
 			failf("conformance: root of size %d is not RFC 9162 MTH", n)
 		}
 		roots++
@@ -609,13 +721,30 @@ func upstreamAssertions() (string, []string) {
 	for n := 1; n <= 100; n++ {
 		for i := 0; i < n; i++ {
 			p, err := big.ProveInclusion(uint64(i), uint64(n))
-			if err != nil || !slices.Equal(toH32s(p), refPath(i, toH32s(leaves[:n]))) {
+			if err != nil || !slices.Equal(p, refPath(i, leaves[:n])) {
 				failf("conformance: ProveInclusion(%d, %d) is not RFC 9162 PATH (%v)", i, n, err)
 			}
 			paths++
 		}
 	}
+	// Every consistency proof, ProveConsistency(m, n) for 0 <= m <= n <= 100:
+	// RFC 9162 PROOF for 0 < m, and the empty proof from size 0
+	// (tree.go:205-207).
+	consProofs := 0
+	for n := 0; n <= 100; n++ {
+		for m := 0; m <= n; m++ {
+			p, err := big.ProveConsistency(uint64(m), uint64(n))
+			want := []crypto.Hash{}
+			if m > 0 {
+				want = refProof(m, leaves[:n])
+			}
+			if err != nil || !slices.Equal(p, want) {
+				failf("conformance: ProveConsistency(%d, %d) is not RFC 9162 PROOF (%v)", m, n, err)
+			}
+			consProofs++
+		}
+	}
 
-	return fmt.Sprintf("upstream assertions: TestASCII 2, TestASCIIV1 2, full proof.Verify %d, TestGetRootHash 6, TestInclusion 5, TestInclusionValid %d proofs + %d corruptions; doc/tools.md examples: Merkle proofs verify %d, consistency 3 to 4 verifies, leaf and tree head signatures do not verify under v0.14.1 %d; duplicate-leaf refusal confirmed; RFC 9162 conformance %d roots, %d paths",
-		full, nv, nc, docMerkle, docUnsigned, roots, paths), fails
+	return fmt.Sprintf("upstream assertions: TestASCII 2, TestASCIIV1 2, full proof.Verify %d, TestGetRootHash 6, TestInclusion 5, TestInclusionValid %d proofs + %d corruptions, TestConsistency 7, TestConsistencyValid %d proofs + %d corruptions (RFC 9162 agrees but on the %d proofs from size 0); doc/tools.md examples: Merkle proofs verify %d, consistency 3 to 4 verifies, leaf and tree head signatures do not verify under v0.14.1 %d; duplicate-leaf refusal confirmed; RFC 9162 conformance %d roots, %d paths, %d consistency proofs",
+		full, nv, nc, cv, cc, fromZero, docMerkle, docUnsigned, roots, paths, consProofs), fails
 }

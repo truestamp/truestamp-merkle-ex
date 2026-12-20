@@ -11,21 +11,26 @@
 
 package main
 
+import "fmt"
+
 // Verbatim copies of fixture literals from the lineage of
 // github.com/transparency-dev/merkle:
 //
 //   - github.com/google/trillian@v1.0.1 merkle/log_verifier_test.go
 //     (the corruption logic below was used unchanged through v1.1.0; from
 //     v1.1.1 to v1.4.2, the last release that still ships merkle/, the
-//     inclusion fixtures and corruptions are identical to
+//     inclusion and consistency fixtures and corruptions are identical to
 //     transparency-dev/merkle@v0.0.2 and add nothing).
 //   - github.com/google/certificate-transparency@0fe5116f4289 (master,
 //     Go pseudo-version v0.0.0-20230802103341-0fe5116f4289): the C++
 //     cpp/merkletree tests and the Python python/ct/crypto tests, where the
-//     LeafInputs / roots / paths tables originally came from.
+//     LeafInputs / roots / paths / consistency proof tables originally came
+//     from.
 //
-// Only values that transparency-dev/merkle@v0.0.2 does not already publish
-// are used from here. Both upstream repositories are Apache-2.0.
+// Only values that transparency-dev/merkle does not already publish (in the
+// v0.0.2 literals or the pin's testdata) are used from here: build.go drops
+// a lineage case whose input and expectation repeat an earlier case. Both
+// upstream repositories are Apache-2.0.
 
 // ---------------------------------------------------------------------------
 // trillian@v1.0.1 merkle/log_verifier_test.go
@@ -250,3 +255,275 @@ var ctPyLeafHash = "7a395c866d5ecdb0cccb623e011dbc392cd348d1d1d72776174e127a24b0
 var ctPyLeafIndex uint64 = 848049
 var ctPyTreeSize uint64 = 3630887
 var ctPyExpectedRootHash = "78316a05c9bcf14a3a4548f5b854a9adfcd46a4c034401b3ce7eb7ac2f1d0ecb"
+
+// ---------------------------------------------------------------------------
+// Consistency proofs in the lineage. Every table of known-good consistency
+// proofs here (trillian@v1.0.1 merkle/log_verifier_test.go:76-99, C++
+// cpp/merkletree/merkle_tree_test.cc:596-617 kSHA256Proofs, Python
+// python/ct/crypto/merkle_test.py:151-173 sha256_proofs) holds the same four
+// proofs as transparency-dev/merkle@v0.0.2 consistencyProofs[0..3]; check.go
+// confirms that for the Python table, which also gives the roots. What the
+// lineage adds is probes and corruptions.
+// ---------------------------------------------------------------------------
+
+// lineageConsistencyProbe is one consistency verification an upstream test
+// asserts: accepts is what the test expects.
+type lineageConsistencyProbe struct {
+	size1, size2 uint64
+	root1, root2 []byte
+	proof        [][]byte
+	accepts      bool
+	desc         string
+}
+
+// collect copies a probe's proof, since the upstream checks reuse and mutate
+// one slice between calls.
+func collect(size1, size2 uint64, root1, root2 []byte, proof [][]byte, accepts bool, desc string) lineageConsistencyProbe {
+	return lineageConsistencyProbe{size1, size2, root1, root2, append([][]byte{}, proof...), accepts, desc}
+}
+
+// trillianVerifierConsistencyCheck transcribes verifierConsistencyCheck,
+// trillian@v1.0.1 merkle/log_verifier_test.go:208-297 (unchanged through
+// v1.1.0), as the list of verifications it asserts: the original proof
+// accepted, then each corruption refused. The proof is non-empty here (the
+// test returns early otherwise, lines 215-219). From line 248 on the test
+// passes the roots swapped (root2, root1), and its "swap roots" probe also
+// doubles snapshot2; the transcription keeps both, as written.
+func trillianVerifierConsistencyCheck(snapshot1, snapshot2 uint64, root1, root2 []byte, proof [][]byte) []lineageConsistencyProbe {
+	out := []lineageConsistencyProbe{collect(snapshot1, snapshot2, root1, root2, proof, true, "original proof (line 210)")}
+	// Wrong snapshot index (lines 221-230).
+	out = append(out,
+		collect(snapshot1-1, snapshot2, root1, root2, proof, false, "snapshot1-1 (line 222)"),
+		collect(snapshot1+1, snapshot2, root1, root2, proof, false, "snapshot1+1 (line 225)"),
+		collect(snapshot1^2, snapshot2, root1, root2, proof, false, "snapshot1^2 (line 228)"))
+	// Wrong tree height (lines 232-238).
+	out = append(out,
+		collect(snapshot1, snapshot2*2, root1, root2, proof, false, "snapshot2*2 (line 233)"),
+		collect(snapshot1, snapshot2/2, root1, root2, proof, false, "snapshot2/2 (line 236)"))
+	// Wrong root (lines 240-246).
+	out = append(out,
+		collect(snapshot1, snapshot2, []byte("WrongRoot"), root2, proof, false, "wrong root1 (line 241)"),
+		collect(snapshot1, snapshot2, root1, []byte("WrongRoot"), proof, false, "wrong root2 (line 244)"))
+	// Swap roots (lines 247-250).
+	out = append(out, collect(snapshot1, snapshot2*2, root2, root1, proof, false, "swapped roots, with snapshot2*2 (line 248)"))
+	// Empty proof (lines 253-256).
+	out = append(out, collect(snapshot1, snapshot2, root2, root1, [][]byte{}, false, "empty proof, roots swapped (line 254)"))
+	// Modify single element of the proof (lines 258-266).
+	for i := 0; i < len(proof); i++ {
+		tmp := proof[i]
+		proof[i] = sha256EmptyTreeHash
+		out = append(out, collect(snapshot1, snapshot2, root2, root1, proof, false, fmt.Sprintf("proof[%d] replaced by sha256EmptyTreeHash, roots swapped (line 262)", i)))
+		proof[i] = tmp
+	}
+	// Add garbage at the end (lines 268-277).
+	out = append(out,
+		collect(snapshot1, snapshot2, root2, root1, append(append([][]byte{}, proof...), []byte("")), false, "trailing garbage, roots swapped (line 270)"),
+		collect(snapshot1, snapshot2, root2, root1, append(append([][]byte{}, proof...), root1), false, "trailing root1, roots swapped (line 275)"))
+	// Remove a node from the end (lines 279-283).
+	out = append(out, collect(snapshot1, snapshot2, root2, root1, proof[:len(proof)-1], false, "truncated proof, roots swapped (line 281)"))
+	// Add garbage at the front (lines 285-294).
+	out = append(out,
+		collect(snapshot1, snapshot2, root2, root1, append([][]byte{{}}, proof...), false, "preceding garbage, roots swapped (line 287)"),
+		collect(snapshot1, snapshot2, root2, root1, append([][]byte{proof[0]}, proof...), false, "preceding proof[0], roots swapped (line 292)"))
+	return out
+}
+
+// trillianVerifyConsistencyProbes are the fixed probes of
+// TestVerifyConsistencyProof, trillian@v1.0.1
+// merkle/log_verifier_test.go:346-399: root1 and root2 start as the 10 bytes
+// "don't care" (lines 350-351), root1 becomes sha256EmptyTreeHash at line 378,
+// root2 and the proof change at lines 388-389. Signature:
+// VerifyConsistencyProof(snapshot1, snapshot2, root1, root2, proof).
+func trillianVerifyConsistencyProbes() []lineageConsistencyProbe {
+	proof := [][]byte{}
+	root1 := []byte("don't care")
+	root2 := []byte("don't care")
+	out := []lineageConsistencyProbe{
+		// Snapshots that are always consistent (lines 353-362).
+		collect(0, 0, root1, root2, proof, true, "always consistent (line 354)"),
+		collect(0, 1, root1, root2, proof, true, "always consistent (line 357)"),
+		collect(1, 1, root1, root2, proof, true, "always consistent (line 360)"),
+		// Time travel to the past (lines 365-371).
+		collect(1, 0, root1, root2, proof, false, "time travel (line 366)"),
+		collect(2, 1, root1, root2, proof, false, "time travel (line 369)"),
+		// Empty proof (lines 373-376).
+		collect(1, 2, root1, root2, proof, false, "empty proof (line 374)"),
+	}
+	root1 = sha256EmptyTreeHash
+	// Roots don't match (lines 379-385).
+	out = append(out,
+		collect(0, 0, root1, root2, proof, false, "mismatched root (line 380)"),
+		collect(1, 1, root1, root2, proof, false, "mismatched root (line 383)"))
+	// Roots match but the proof is not empty (lines 387-399).
+	root2 = sha256EmptyTreeHash
+	proof = [][]byte{sha256EmptyTreeHash}
+	out = append(out,
+		collect(0, 0, root1, root2, proof, false, "non-empty proof (line 391)"),
+		collect(0, 1, root1, root2, proof, false, "non-empty proof (line 394)"),
+		collect(1, 1, root1, root2, proof, false, "non-empty proof (line 397)"))
+	return out
+}
+
+// ctCppVerifierConsistencyCheck transcribes the C++ VerifierConsistencyCheck,
+// cpp/merkletree/merkle_tree_test.cc:728-806, as the list of verifications it
+// asserts (EXPECT_TRUE for the original, EXPECT_FALSE for each corruption),
+// for a non-empty proof (lines 735-738 return early otherwise). The bytes
+// "WrongRoot" are line 755-756; kSHA256EmptyTreeHash is SHA-256("")
+// (lines 256-259), the same value as sha256EmptyTreeHash.
+func ctCppVerifierConsistencyCheck(snapshot1, snapshot2 uint64, root1, root2 []byte, proof [][]byte) []lineageConsistencyProbe {
+	wrongRoot := []byte("WrongRoot")
+	out := []lineageConsistencyProbe{
+		collect(snapshot1, snapshot2, root1, root2, proof, true, "original proof (line 732)"),
+		// Wrong snapshot index.
+		collect(snapshot1-1, snapshot2, root1, root2, proof, false, "snapshot1 - 1 (line 741)"),
+		collect(snapshot1+1, snapshot2, root1, root2, proof, false, "snapshot1 + 1 (line 743)"),
+		collect(snapshot1^2, snapshot2, root1, root2, proof, false, "snapshot1 ^ 2 (line 745)"),
+		// Wrong tree height.
+		collect(snapshot1, snapshot2*2, root1, root2, proof, false, "snapshot2 * 2 (line 749)"),
+		collect(snapshot1, snapshot2/2, root1, root2, proof, false, "snapshot2 / 2 (line 751)"),
+		// Wrong root.
+		collect(snapshot1, snapshot2, root1, wrongRoot, proof, false, "wrong root2 (line 757)"),
+		collect(snapshot1, snapshot2, wrongRoot, root2, proof, false, "wrong root1 (line 759)"),
+		// Swap roots.
+		collect(snapshot1, snapshot2, root2, root1, proof, false, "swapped roots (line 762)"),
+		// Empty proof.
+		collect(snapshot1, snapshot2, root1, root2, [][]byte{}, false, "empty proof (line 768)"),
+	}
+	// Modify a single element in the proof.
+	for j := range proof {
+		wrong := append([][]byte{}, proof...)
+		wrong[j] = sha256EmptyTreeHash
+		out = append(out, collect(snapshot1, snapshot2, root1, root2, wrong, false, fmt.Sprintf("proof[%d] replaced by kSHA256EmptyTreeHash (line 775)", j)))
+	}
+	// Add garbage at the end of the proof.
+	out = append(out,
+		collect(snapshot1, snapshot2, root1, root2, append(append([][]byte{}, proof...), []byte{}), false, "trailing empty string (line 782)"),
+		collect(snapshot1, snapshot2, root1, root2, append(append([][]byte{}, proof...), proof[len(proof)-1]), false, "trailing copy of the last node (line 787)"))
+	// Remove a node from the end.
+	out = append(out, collect(snapshot1, snapshot2, root1, root2, proof[:len(proof)-1], false, "last node removed (line 793)"))
+	// Add garbage in the beginning of the proof.
+	out = append(out,
+		collect(snapshot1, snapshot2, root1, root2, append([][]byte{{}}, proof...), false, "preceding empty string (line 800)"),
+		collect(snapshot1, snapshot2, root1, root2, append([][]byte{proof[0]}, proof...), false, "preceding copy of proof[0] (line 804)"))
+	return out
+}
+
+// ctCppVerifyConsistencyProbes are the fixed probes of
+// TEST_F(MerkleVerifierTest, VerifyConsistencyProof),
+// cpp/merkletree/merkle_tree_test.cc:850-874: root1 and root2 start as empty
+// strings (line 852), root1 becomes kSHA256EmptyTreeHash at line 865, root2
+// and the proof change at lines 870-871. Signature:
+// VerifyConsistency(snapshot1, snapshot2, root1, root2, proof).
+func ctCppVerifyConsistencyProbes() []lineageConsistencyProbe {
+	proof := [][]byte{}
+	root1, root2 := []byte{}, []byte{}
+	out := []lineageConsistencyProbe{
+		// Snapshots that are always consistent.
+		collect(0, 0, root1, root2, proof, true, "always consistent (line 854)"),
+		collect(0, 1, root1, root2, proof, true, "always consistent (line 855)"),
+		collect(1, 1, root1, root2, proof, true, "always consistent (line 856)"),
+		// Time travel to the past.
+		collect(1, 0, root1, root2, proof, false, "time travel (line 860)"),
+		collect(2, 1, root1, root2, proof, false, "time travel (line 861)"),
+		// Empty proof.
+		collect(1, 2, root1, root2, proof, false, "empty proof (line 863)"),
+	}
+	root1 = sha256EmptyTreeHash
+	// Roots don't match.
+	out = append(out,
+		collect(0, 0, root1, root2, proof, false, "roots don't match (line 867)"),
+		collect(1, 1, root1, root2, proof, false, "roots don't match (line 868)"))
+	// Roots match but the proof is not empty.
+	root2 = sha256EmptyTreeHash
+	proof = append(proof, sha256EmptyTreeHash)
+	out = append(out,
+		collect(0, 0, root1, root2, proof, false, "non-empty proof (line 872)"),
+		collect(0, 1, root1, root2, proof, false, "non-empty proof (line 873)"),
+		collect(1, 1, root1, root2, proof, false, "non-empty proof (line 874)"))
+	return out
+}
+
+// ctPyConsistencyProof is one consistency verification of the Python
+// MerkleVerifierTest: (old_tree_size, new_tree_size, old_root, new_root,
+// proof), hex strings, and whether the test expects acceptance
+// (assertTrue) or an exception (assertRaises).
+type ctPyConsistencyProof struct {
+	test             string
+	oldSize, newSize uint64
+	oldRoot, newRoot string
+	proof            []string
+	accepts          bool
+}
+
+// ctPySha256Proofs is MerkleVerifierTest.sha256_proofs,
+// python/ct/crypto/merkle_test.py:151-173, asserted valid by
+// test_verify_tree_consistency (lines 256-259).
+var ctPySha256Proofs = []ctPyConsistencyProof{
+	{"test_verify_tree_consistency (lines 256-259) sha256_proofs[0]", 1, 1,
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		[]string{}, true},
+	{"test_verify_tree_consistency (lines 256-259) sha256_proofs[1]", 1, 8,
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+		[]string{"96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+			"5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
+			"6b47aaf29ee3c2af9af889bc1fb9254dabd31177f16232dd6aab035ca39bf6e4"}, true},
+	{"test_verify_tree_consistency (lines 256-259) sha256_proofs[2]", 6, 8,
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+		[]string{"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+			"ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
+			"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}, true},
+	{"test_verify_tree_consistency (lines 256-259) sha256_proofs[3]", 2, 5,
+		"fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+		"4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+		[]string{"5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
+			"bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b"}, true},
+}
+
+// ctPyConsistencyTests are the other consistency tests of
+// MerkleVerifierTest, python/ct/crypto/merkle_test.py:261-342, each with its
+// literal arguments.
+var ctPyConsistencyTests = []ctPyConsistencyProof{
+	{"test_verify_tree_consistency_always_accepts_empty_tree (lines 261-269, 'Give some bogus proof too; it should be ignored')", 0, 1,
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		[]string{"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}, true},
+	{"test_verify_tree_consistency_for_equal_tree_sizes (lines 271-279, 'a bogus proof that should be ignored')", 3, 3,
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		[]string{"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}, true},
+	{"test_verify_tree_consistency_for_equal_tree_sizes (lines 281-286, equal sizes but different hashes)", 3, 3,
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01e",
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		[]string{}, false},
+	{"test_verify_tree_consistency_newer_tree_is_smaller (lines 288-296)", 5, 2,
+		"4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+		"fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+		[]string{"5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e",
+			"bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b"}, false},
+	{"test_verify_tree_consistency_proof_too_short (lines 298-306)", 6, 8,
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+		[]string{"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+			"ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0"}, false},
+	{"test_verify_tree_consistency_bad_second_hash (lines 308-318)", 6, 8,
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604329",
+		[]string{"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+			"ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
+			"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}, false},
+	{"test_verify_tree_consistency_both_hashes_bad (lines 320-330)", 6, 8,
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ee",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604329",
+		[]string{"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+			"ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
+			"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}, false},
+	{"test_verify_tree_consistency_bad_first_hash (lines 332-342)", 6, 8,
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ee",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+		[]string{"0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a",
+			"ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0",
+			"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"}, false},
+}

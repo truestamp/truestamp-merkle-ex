@@ -24,8 +24,9 @@ github.com/google/certificate-transparency-go
       scanner/scanner_test_data.go lines 360-400 procedure (makeParent,
       CalcRootHash) that explains a fixture deviation.
     ours.go
-      Short literals: the error texts of merkletree/merkle_verifier.go
-      lines 86, 89, 99 and 114, which the -ours check matches.
+      Short literals: fragments of the error texts of
+      merkletree/merkle_verifier.go lines 86, 89, 99, 114, 122, 126, 129,
+      138, 144, 171, 192, 197, 207 and 210, which the -ours check matches.
 
   Vendored upstream files, byte for byte from the v1.0.16 module zip,
   unmodified, with their SHA-256 values pinned in main.go:

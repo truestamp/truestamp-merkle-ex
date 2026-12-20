@@ -7,7 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 
 A Go program that checks truestamp_merkle against `golang.org/x/mod/sumdb/tlog`
 v0.41.0, the transparency log behind the Go checksum database. tlog follows
-RFC 9162 section 2.1 exactly, the same contract as the library.
+RFC 9162 section 2.1 exactly, the same contract as the library, for both
+inclusion proofs (`ProveRecord`, `CheckRecord`) and consistency proofs
+(`ProveTree`, `CheckTree`).
 
 The program lives at `interop/go/x-mod-sumdb-tlog/` in the truestamp_merkle
 repository, and its fixture at `vectors/interop/x-mod-sumdb-tlog.json`.
@@ -16,15 +18,24 @@ It does two things:
 
 1. **Fixture.** It regenerates `vectors/interop/x-mod-sumdb-tlog.json` from the
    upstream test literals with tlog's own functions, requires the file to be
-   byte-identical, and checks every entry with tlog. The client_test.go cases
-   take their `upstream_expectation` from a replay of the sumdb client's
-   lookups through `tlog.TileHashReader`, because upstream asserts those proofs
-   through the client and never through `tlog.CheckRecord`.
-2. **Ours** (`-ours`). It checks the library's `vectors/merkle.json` with tlog:
-   the empty root, every tree root and depth, every listed path, every
-   `walk_accepts` case, and the `walk_refusals` cases for `index_out_of_range`
-   and `wrong_path_length`, which tlog must refuse (tlog accepts none of them,
-   and that count of 0 is pinned).
+   byte-identical, and checks every entry with tlog. The file's `inclusion` and
+   `consistency` sections hold what upstream publishes or asserts: the sumdb
+   client tests' trees and the proof of misbehavior that `TestClientFork`
+   records, and `TestTree`'s proofs with each of its corruptions. They also
+   hold edge cases built over the same data, which upstream never asks
+   about. The client_test.go cases take their `upstream_expectation` from a
+   replay of the sumdb client's lookups through `tlog.TileHashReader`,
+   because upstream asserts those statements through the client and never
+   through `tlog.CheckRecord` or `tlog.CheckTree`. The program also compares
+   tlog with the independent RFC 9162 reference in `interop/go/ours` (through
+   `reference.go`) on every case, and on every proof of upstream's whole
+   `TestTree` range (sizes 1 to 100).
+2. **Ours** (`-ours`). It checks the library's `vectors/merkle.json` with tlog
+   through the shared checker in `interop/go/ours`. Every root of every prefix
+   of every tree, every inclusion and consistency proof is generated with tlog
+   and verified with tlog, and so is every accepted proof tlog can take. The
+   refusals any RFC 9162 verifier must make are refused against every
+   candidate root. tlog accepts none of them.
 
 ## Running
 
@@ -49,35 +60,43 @@ and exits 0. The program reads only the two paths it is given. After the
 module cache is warm it needs no network
 (`GOFLAGS=-mod=mod GOPROXY=off GOTOOLCHAIN=local go run . ...` works).
 
-## What -ours requires
+## What -ours pins
 
-`constants`, `trees`, `walk_accepts` and `walk_refusals` must each be present
-and non-empty, and every tree with entries must list paths. Members the
-program does not read are ignored, so a new member does not break it. A member
-it reads that is missing or has the wrong type is a failure, never a skip.
-Only two things are skipped, and each is counted and named on the OK line:
+The shared checker fails unless the cases it skips, the refusals tlog accepts,
+and the number of cases past `MaxSize`, are exactly those `ours.go` pins. tlog
+accepts no refusal. It skips the 12 refusals whose leaf hash, node or old root
+is not 32 bytes: such a value cannot be handed to tlog at all, since
+`tlog.Hash` is `[32]byte`. The other refusals must carry tlog's texts:
+`tlog: invalid inputs in CheckRecord`, `tlog: invalid inputs in CheckTree` and
+`invalid transparency proof`.
 
-- a `walk_refusals` digest or path node that is not hex, which has no byte
-  value to hand tlog (today: "the path length is checked before any node",
-  whose node is `"bad"`);
-- an integer tlog cannot take (today: the `walk_accepts` case "64 steps under
-  the default cap", whose `tree_size` of 2^64 - 1 does not fit `int64`).
+Not asked: the 10 refusals whose leaf, node or old root is a JSON number or
+null, which tlog's `Hash` and proof types cannot hold, and the 15 cases with a
+tree size past 2^62 (below). The OK line counts both, and `ours.go` pins the 15.
 
-Both skip counts are pinned at 1, so a new skip fails until it is looked at.
+tlog has no node IDs, so the checker gets no subtree lists. The program reads
+the stored-hash indexes each proof asks its `HashReader` for. It confirms they
+are the file's subtrees for every tree proof: the same perfect subtrees, in
+increasing stored-hash order rather than the file's order where the two
+differ. The empty tree's root is checked: `TreeHash(0)` is SHA-256 of nothing.
 
 ## Limits of tlog
 
-tlog uses `int64` sizes, so a `tree_size` of 2^64 - 1 is skipped. It also never
-returns for a tree of more than 2^62 leaves: its `maxpow2` helper overflows
-there. The program does not pass tlog such a size from a file; it skips the
-case instead.
+tlog uses `int64` sizes, and it never returns for a tree of more than 2^62
+leaves: its `maxpow2` helper loops forever there, because `1<<63` is negative
+and `1<<64` is 0. `-ours` sets the shared checker's `MaxSize` to 2^62, so a case
+past it is not asked (today every such case is past `int64` too). The adapter
+still refuses, instead of making, any call that would not return, and the
+fixture check guards every size it reads from the file the same way.
 
 ## Files
 
-- `main.go`: command line, fixture generation and entry-by-entry checks.
+- `main.go`: fixture generation and entry-by-entry checks.
+- `consistency.go`: the fixture's `consistency` section.
 - `upstream.go`: the upstream literals, each with its file and line.
 - `clientpath.go`: the sumdb client lookup replay.
-- `edges.go`, `reference.go`: edge cases and an independent RFC 9162 reference.
+- `edges.go`, `reference.go`: inclusion edge cases, and the comparisons with the
+  RFC 9162 reference in `interop/go/ours`.
 - `sources.go`: the fixture's sources and notes.
-- `ours.go`: the `-ours` check.
+- `ours.go`: the `-ours` adapter over `interop/go/ours`.
 - `LICENSE-golang-x-mod`, `NOTICE`: upstream license and attribution.

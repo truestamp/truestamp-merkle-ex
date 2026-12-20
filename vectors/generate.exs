@@ -6,14 +6,48 @@
 #     elixir vectors/generate.exs           rewrite the file
 #     elixir vectors/generate.exs --check   exit 1 if the file differs from this output
 #
-# This is a second implementation of the tree contract, transcribed from RFC 9162 section
-# 2.1 rather than from lib/: the tree hash and audit path use the RFC's recursive
-# definitions, where the library builds level by level. It uses only :crypto and Base
-# and runs with plain `elixir`, so it cannot load the library: a defect in one cannot
-# hide in both.
+# Every value comes from test/support/rfc9162.ex, a transcription of RFC 9162 section 2.1
+# made from the RFC rather than from lib/: the tree hash, the audit path and the
+# consistency proof are the RFC's recursive definitions (MTH, PATH, PROOF and SUBPROOF),
+# where the library works from perfect subtrees, and the two verification loops are
+# written out from sections 2.1.3.2 and 2.1.4.2. This script runs with plain `elixir` and
+# loads only that file, so it cannot load the library: a defect in one cannot hide in
+# both. Every root it writes is checked against what the RFC's verification reaches, and
+# every refusal against the RFC's loops.
+
+# Under plain elixir a call into the library is an undefined module, which Elixir only
+# warns about, so any warning loading the transcription fails the run.
+{_, diagnostics} =
+  Code.with_diagnostics(fn -> Code.require_file("../test/support/rfc9162.ex", __DIR__) end)
+
+if diagnostics != [] do
+  messages = Enum.map_join(diagnostics, "\n", & &1.message)
+  raise "test/support/rfc9162.ex must load cleanly without the library:\n" <> messages
+end
 
 defmodule MerkleVectors do
+  import Bitwise
+
+  import Truestamp.Merkle.RFC9162,
+    only: [
+      sha256: 1,
+      hex: 1,
+      unhex: 1,
+      leaf_hash: 1,
+      tree: 1,
+      periodic_tree: 0,
+      root: 2,
+      inclusion_path: 3,
+      consistency_path: 3,
+      inclusion_subtrees: 2,
+      consistency_subtrees: 2,
+      periodic_leaf: 1,
+      walk: 4,
+      consistency_root: 4
+    ]
+
   @path Path.join(__DIR__, "merkle.json")
+  @max 0xFFFF_FFFF_FFFF_FFFF
 
   def main(["--check"]) do
     if File.read!(@path) == render() do
@@ -31,400 +65,511 @@ defmodule MerkleVectors do
 
   def main(_), do: raise(ArgumentError, "usage: elixir vectors/generate.exs [--check]")
 
-  # ── RFC 9162 section 2.1 ──────────────────────────────────────────────
+  # A proof's subtrees as the file spells them: [level, index].
+  defp subtree_ids(subtrees), do: for({level, index} <- subtrees, do: [level, index])
 
-  defp sha256(bytes), do: :crypto.hash(:sha256, bytes)
-  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
-  defp unhex(text), do: Base.decode16!(text, case: :lower)
+  defp pow2(k), do: 1 <<< k
 
-  # k: the largest power of two smaller than n (n > 1).
-  defp split(n), do: Enum.find(Stream.iterate(1, &(&1 * 2)), &(&1 * 2 >= n))
-
-  # 2.1.1: MTH({}) = HASH(), MTH({d0}) = HASH(0x00 || d0),
-  # MTH(D[n]) = HASH(0x01 || MTH(D[0:k]) || MTH(D[k:n])). Leaves are 32-byte digests.
-  defp mth([]), do: sha256(<<>>)
-  defp mth([digest]), do: sha256(<<0x00>> <> digest)
-
-  defp mth(digests) do
-    k = split(length(digests))
-    sha256(<<0x01>> <> mth(Enum.take(digests, k)) <> mth(Enum.drop(digests, k)))
-  end
-
-  # 2.1.3.1: PATH(0, {d0}) = {}; for m < k, PATH(m, D[n]) = PATH(m, D[0:k]) : MTH(D[k:n]);
-  # for m >= k, PATH(m, D[n]) = PATH(m - k, D[k:n]) : MTH(D[0:k]).
-  defp audit_path(0, [_digest]), do: []
-
-  defp audit_path(m, digests) do
-    k = split(length(digests))
-
-    if m < k,
-      do: audit_path(m, Enum.take(digests, k)) ++ [mth(Enum.drop(digests, k))],
-      else: audit_path(m - k, Enum.drop(digests, k)) ++ [mth(Enum.take(digests, k))]
-  end
-
-  # 2.1.3.2, returning the root it reaches, or :fail where the RFC says to fail.
-  defp walk(leaf_digest, index, size, path) do
-    if index >= size,
-      do: :fail,
-      else: walk_loop(index, size - 1, sha256(<<0x00>> <> leaf_digest), path)
-  end
-
-  defp walk_loop(_fnum, snum, r, []), do: if(snum == 0, do: r, else: :fail)
-  defp walk_loop(_fnum, 0, _r, [_ | _]), do: :fail
-
-  defp walk_loop(fnum, snum, r, [p | rest]) do
-    {fnum, snum, r} =
-      if Bitwise.band(fnum, 1) == 1 or fnum == snum do
-        {fnum, snum} = shift_to_odd(fnum, snum)
-        {fnum, snum, sha256(<<0x01>> <> p <> r)}
-      else
-        {fnum, snum, sha256(<<0x01>> <> r <> p)}
-      end
-
-    walk_loop(Bitwise.bsr(fnum, 1), Bitwise.bsr(snum, 1), r, rest)
-  end
-
-  defp shift_to_odd(fnum, snum) do
-    if Bitwise.band(fnum, 1) == 1 or fnum == 0,
-      do: {fnum, snum},
-      else: shift_to_odd(Bitwise.bsr(fnum, 1), Bitwise.bsr(snum, 1))
-  end
-
-  defp depth(0), do: 0
-  defp depth(1), do: 0
-  defp depth(n), do: Enum.find(0..64, &(Bitwise.bsl(1, &1) >= n))
-
-  defp binary(index, size, path) do
-    IO.iodata_to_binary([<<index::unsigned-big-64, size::unsigned-big-64>> | path])
-  end
+  # Both binary forms: two unsigned 64-bit big-endian integers, then each node's 32 bytes.
+  defp binary_form(x, y, path), do: IO.iodata_to_binary([<<x::64, y::64>> | path])
 
   # ── The vectors ───────────────────────────────────────────────────────
 
-  defp digest_of(text), do: sha256(text)
+  defp inclusion_case(t, index, size) do
+    path = inclusion_path(t, index, size)
 
-  defp entries(key_prefix, key_width, digest_prefix, count) do
-    for i <- 1..count//1 do
-      %{
-        key: key_prefix <> String.pad_leading(Integer.to_string(i), key_width, "0"),
-        digest: hex(digest_of(digest_prefix <> Integer.to_string(i)))
-      }
-    end
+    obj([
+      {"leaf_index", index},
+      {"tree_size", size},
+      {"inclusion_path", Enum.map(path, &hex/1)},
+      {"subtrees", subtree_ids(inclusion_subtrees(index, size))},
+      {"binary_hex", hex(binary_form(index, size, path))}
+    ])
   end
 
-  defp tree(name, entries, path_keys) do
-    sorted = Enum.sort_by(entries, & &1.key)
-    digests = Enum.map(sorted, &unhex(&1.digest))
-    size = length(entries)
+  defp consistency_case(t, m, n) do
+    path = consistency_path(t, m, n)
 
-    paths =
-      for key <- path_keys do
-        index = Enum.find_index(sorted, &(&1.key == key))
-        path = audit_path(index, digests)
+    obj([
+      {"tree_size_1", m},
+      {"tree_size_2", n},
+      {"consistency_path", Enum.map(path, &hex/1)},
+      {"subtrees", subtree_ids(consistency_subtrees(m, n))},
+      {"binary_hex", hex(binary_form(m, n, path))}
+    ])
+  end
 
-        obj([
-          {"key", key},
-          {"digest", Enum.at(sorted, index).digest},
-          {"leaf_index", index},
-          {"tree_size", size},
-          {"path", Enum.map(path, &hex/1)},
-          {"binary_hex", hex(binary(index, size, path))}
-        ])
-      end
+  # A tree with every root of a prefix, every inclusion proof at its size (or the
+  # indexes given), and every consistency proof for 0 < m <= n (or the pairs given).
+  defp tree_case(name, leaves, opts \\ []) do
+    t = tree(leaves)
+    n = length(leaves)
+    indexes = Keyword.get(opts, :indexes, Enum.to_list(0..(n - 1)//1))
+    pairs = Keyword.get(opts, :pairs, for(b <- 1..n//1, a <- 1..b//1, do: {a, b}))
 
     obj([
       {"name", name},
-      {"entries", Enum.map(entries, &obj([{"key", &1.key}, {"digest", &1.digest}]))},
-      {"root", hex(mth(digests))},
-      {"depth", depth(size)},
-      {"tree_size", size},
-      {"paths", paths}
+      {"leaf_data_hex", Enum.map(leaves, &hex/1)},
+      {"tree_size", n},
+      {"root", hex(root(t, n))},
+      {"prefix_roots", for(size <- 0..n, do: hex(root(t, size)))},
+      {"inclusion", for(index <- indexes, do: inclusion_case(t, index, n))},
+      {"consistency", for({a, b} <- pairs, do: consistency_case(t, a, b))}
     ])
   end
 
   defp trees do
-    small =
-      for n <- 0..8 do
-        entries = entries("key", 2, "leaf", n)
-        tree("leaf-#{n}", entries, Enum.map(entries, & &1.key))
-      end
+    # leaf-n: the leaf data are the 32 bytes of SHA-256("leaf1") to SHA-256("leaf<n>"),
+    # the digests of 0.1.0's small trees in their key order, so the roots are 0.1.0's.
+    small = for n <- 0..9, do: tree_case("leaf-#{n}", for(i <- 1..n//1, do: sha256("leaf#{i}")))
 
-    mixed = mixed_entries()
+    lengths =
+      for size <- [0, 1, 2, 31, 32, 33, 63, 64, 65, 255, 256, 4096],
+          do: :binary.copy(<<size &&& 255>>, size)
+
+    big = for i <- 1..300, do: sha256("bigleaf#{i}")
 
     small ++
       [
-        tree("mixed-keys", mixed, Enum.map(mixed, & &1.key)),
-        tree("bigleaf-300", entries("lk", 4, "bigleaf", 300), ["lk0001", "lk0150", "lk0300"])
+        # Every proof into sizes 16 and 17, the first a power of two.
+        tree_case("leaf-17", for(i <- 1..17, do: sha256("leaf#{i}")),
+          pairs: for(n <- [16, 17], m <- 1..n, do: {m, n})
+        ),
+        # Leaf data of twelve lengths, from none to 4 KiB: no length is special.
+        tree_case("lengths", lengths,
+          pairs: for(m <- 1..12, n <- Enum.uniq([m, m + 1, 12]), n <= 12, do: {m, n})
+        ),
+        # Equal leaves are leaves like any other.
+        tree_case("repeated", List.duplicate("same", 5)),
+        # 0.1.0's 300-entry tree, in its key order.
+        tree_case("bigleaf-300", big,
+          indexes: [0, 1, 149, 255, 256, 298, 299],
+          pairs: [
+            {1, 300},
+            {2, 300},
+            {3, 300},
+            {128, 300},
+            {255, 256},
+            {256, 300},
+            {299, 300},
+            {300, 300},
+            {150, 299},
+            {7, 255}
+          ]
+        )
       ]
   end
 
-  # Listed out of byte order, so a port must sort: upper and lower case, punctuation,
-  # digits that sort differently as text than as numbers, a key that is a prefix of
-  # others ("a" before "a-", "a.", "a0" and "a_"), the longest key allowed, and two keys
-  # that share a digest.
-  defp mixed_entries do
-    keys =
-      ["b", "a_", "B", "A", "_x", "a.", "-x", ".x", "a-", "a", "a0", "10", "9"] ++
-        [String.duplicate("k", 36)]
+  # Proofs a verifier must accept at sizes no tree in memory reaches, from the periodic
+  # tree, with the root each reaches. Each takes 64-bit arithmetic: the indexes and sizes
+  # have high bits set, and the longest proofs of each kind are here.
+  defp inclusion_accepts do
+    t = periodic_tree()
 
-    for {key, i} <- Enum.with_index(keys, 1) do
-      digest = if key in ["B", "_x"], do: digest_of("shared"), else: digest_of("mixed#{i}")
-      %{key: key, digest: hex(digest)}
+    for {name, index, size, cap} <- [
+          {"one leaf, empty path", 0, 1, 64},
+          {"32 nodes under a cap of 32", 0, pow2(32), 32},
+          {"the last of 2^40 + 1 leaves", pow2(40), pow2(40) + 1, 64},
+          {"the last of 2^63 + 1 leaves", pow2(63), pow2(63) + 1, 64},
+          {"index 0 of 2^64 - 1 leaves: 64 nodes, the longest", 0, @max, 64},
+          {"index 2^63 - 1 of 2^64 - 1 leaves: 64 nodes", pow2(63) - 1, @max, 64},
+          {"index 2^64 - 2 of 2^64 - 1 leaves: 63 nodes", @max - 1, @max, 64},
+          {"a one-node path at size 2^32 + 1 under a cap of 1", pow2(32), pow2(32) + 1, 1}
+        ] do
+      path = inclusion_path(t, index, size)
+      leaf = periodic_leaf(index)
+
+      obj([
+        {"name", name},
+        {"leaf", obj([{"data_hex", hex(leaf)}])},
+        {"proof",
+         obj([
+           {"leaf_index", index},
+           {"tree_size", size},
+           {"inclusion_path", Enum.map(path, &hex/1)}
+         ])},
+        {"max_path_length", cap},
+        {"root", hex(checked(walk(leaf_hash(leaf), index, size, path), root(t, size)))},
+        {"binary_hex", hex(binary_form(index, size, path))}
+      ])
     end
   end
 
-  defp nodes(count, label), do: for(i <- 1..count//1, do: digest_of("#{label}#{i}"))
+  defp consistency_accepts do
+    t = periodic_tree()
 
-  defp proof_obj(index, size, path) do
-    obj([
-      {"leaf_index", index},
-      {"tree_size", size},
-      {"path",
-       Enum.map(path, fn p -> if is_binary(p) and byte_size(p) == 32, do: hex(p), else: p end)}
-    ])
-  end
+    for {name, m, n, cap} <- [
+          {"2^63 - 1 to 2^64 - 1: 65 nodes, the longest", pow2(63) - 1, @max, 65},
+          {"2^63 to 2^64 - 1: a power of two, so the old root is left out", pow2(63), @max, 65},
+          {"2^32 - 1 to 2^32", pow2(32) - 1, pow2(32), 65},
+          {"1 to 2^64 - 1", 1, @max, 65},
+          {"2^64 - 2 to 2^64 - 1", @max - 1, @max, 65},
+          {"2^64 - 1 to itself: an empty path", @max, @max, 0},
+          {"3 to 2^40 under a cap of 41", 3, pow2(40), 41}
+        ] do
+      path = consistency_path(t, m, n)
+      old_root = root(t, m)
+      new_root = checked(consistency_root(m, n, old_root, path), root(t, n))
 
-  # Proofs a walk must accept, with the root each reaches.
-  defp walk_accepts do
-    d = digest_of("leaf1")
-    three = Enum.map(1..3, &digest_of("leaf#{&1}"))
-    size3_path = audit_path(0, three)
-
-    [
-      {"one entry, empty path", 0, 1, [], 64},
-      {"last of three: one step, the carried leaf", 2, 3, nodes(1, "s"), 64},
-      {"first of seven", 0, 7, nodes(3, "s"), 64},
-      {"last of seven", 6, 7, nodes(2, "s"), 64},
-      {"32 steps under a cap of 32", 0, Bitwise.bsl(1, 32), nodes(32, "s"), 32},
-      {"64 steps under the default cap", 0, 0xFFFF_FFFF_FFFF_FFFF, nodes(64, "s"), 64},
-      {"a size-3 path claimed at size 4 reaches the size-3 root", 0, 4, size3_path, 64},
-      # Indexes with high bits set, so a verifier's index arithmetic must hold all 64
-      # bits: each of the first two walks shifts the index right by 40 and 63 places at
-      # once, and the last two take 63 and 64 steps at the largest tree size.
-      {"the last of 2^40 + 1 entries", pow2(40), pow2(40) + 1,
-       reaching(d, pow2(40), pow2(40) + 1), 64},
-      {"the last of 2^63 + 1 entries", pow2(63), pow2(63) + 1,
-       reaching(d, pow2(63), pow2(63) + 1), 64},
-      {"index 2^64 - 2 of 2^64 - 1 entries", pow2(64) - 2, pow2(64) - 1,
-       reaching(d, pow2(64) - 2, pow2(64) - 1), 64},
-      {"index 2^63 - 1 of 2^64 - 1 entries", pow2(63) - 1, pow2(64) - 1,
-       reaching(d, pow2(63) - 1, pow2(64) - 1), 64},
-      # The cap limits a path's length, never the tree size a proof states.
-      {"a one-node path at size 2^32 + 1 under a cap of 1", pow2(32), pow2(32) + 1,
-       reaching(d, pow2(32), pow2(32) + 1), 1}
-    ]
-    |> Enum.map(fn {name, index, size, path, cap} ->
-      digest = if String.starts_with?(name, "a size-3"), do: hd(three), else: d
-      accept(name, digest, proof_obj(index, size, path), index, size, path, cap)
-    end)
-    |> Enum.concat([
-      # A proof object's other members are ignored.
-      accept(
-        "a proof with another member",
-        d,
-        obj([
-          {"leaf_index", 2},
-          {"tree_size", 3},
-          {"path", Enum.map(nodes(1, "s"), &hex/1)},
-          {"note", "ignored"}
-        ]),
-        2,
-        3,
-        nodes(1, "s"),
-        64
-      )
-    ])
-  end
-
-  defp accept(name, digest, proof, index, size, path, cap) do
-    obj([
-      {"name", name},
-      {"digest", hex(digest)},
-      {"proof", proof},
-      {"max_steps", cap},
-      {"root", hex(walk(digest, index, size, path))},
-      {"binary_hex", hex(binary(index, size, path))}
-    ])
-  end
-
-  defp pow2(k), do: Bitwise.bsl(1, k)
-
-  # Arbitrary nodes, as many as the RFC's loop takes for this index and size.
-  defp reaching(digest, index, size) do
-    Enum.find_value(0..64, fn count ->
-      path = nodes(count, "h")
-      if walk(digest, index, size, path) != :fail, do: path
-    end)
-  end
-
-  # Inputs a walk must refuse, with the error it names. "proof" is written as JSON, so a
-  # case whose proof is not an object uses the value itself.
-  defp walk_refusals do
-    d = hex(digest_of("leaf1"))
-    [s1, s2, s3] = Enum.map(nodes(3, "s"), &hex/1)
-    good = proof_obj(0, 3, [s1, s2] |> Enum.map(&unhex/1))
-
-    ([
-       {"uppercase digest", String.upcase(d), good, 64, "invalid_leaf"},
-       {"digest with a trailing newline", d <> "\n", good, 64, "invalid_leaf"},
-       {"63-character digest", binary_part(d, 0, 63), good, 64, "invalid_leaf"},
-       {"empty digest", "", good, 64, "invalid_leaf"},
-       {"62-character digest", binary_part(d, 0, 62), good, 64, "invalid_leaf"},
-       {"66-character digest", d <> "ab", good, 64, "invalid_leaf"},
-       {"128-character digest", d <> d, good, 64, "invalid_leaf"},
-       {"empty node", d, raw(0, 3, [s1, ""]), 64, "invalid_node"},
-       {"62-character node", d, raw(0, 3, [s1, binary_part(s2, 0, 62)]), 64, "invalid_node"},
-       {"66-character node", d, raw(0, 3, [s1, s2 <> "ab"]), 64, "invalid_node"},
-       {"128-character node", d, raw(0, 3, [s1, s2 <> s2]), 64, "invalid_node"},
-       {"leaf_index below 0", d, raw(-1, 3, [s1, s2]), 64, "invalid_proof"},
-       {"tree_size 0", d, raw(0, 0, []), 64, "invalid_proof"},
-       {"tree_size past 2^64 - 1", d, raw(0, 18_446_744_073_709_551_616, []), 64,
-        "invalid_proof"},
-       {"leaf_index as a string", d, raw("0", 3, [s1, s2]), 64, "invalid_proof"},
-       {"no path member", d, obj([{"leaf_index", 0}, {"tree_size", 3}]), 64, "invalid_proof"},
-       {"leaf_index equal to tree_size", d, raw(3, 3, [s1, s2]), 64, "index_out_of_range"},
-       {"leaf_index past tree_size", d, raw(9, 3, [s1, s2]), 64, "index_out_of_range"},
-       {"a 33-step path under a cap of 32", d, raw(0, Bitwise.bsl(1, 33), []), 32,
-        "too_many_steps"},
-       {"a whole 3-step path under a cap of 2", d, raw(0, 7, [s1, s2, s3]), 2, "too_many_steps"},
-       {"one node short", d, raw(0, 3, [s1]), 64, "wrong_path_length"},
-       {"one node extra", d, raw(0, 3, [s1, s2, s1]), 64, "wrong_path_length"},
-       {"no nodes for two entries", d, raw(0, 2, []), 64, "wrong_path_length"},
-       {"a node for one entry", d, raw(0, 1, [s1]), 64, "wrong_path_length"},
-       {"path that is not a list", d, raw(0, 3, "not a list"), 64, "invalid_proof"},
-       {"uppercase node", d, raw(0, 3, [String.upcase(s1), s2]), 64, "invalid_node"},
-       {"node with a trailing newline", d, raw(0, 3, [s1 <> "\n", s2]), 64, "invalid_node"},
-       {"63-character node", d, raw(0, 3, [binary_part(s1, 0, 63), s2]), 64, "invalid_node"},
-       {"node with a two-character prefix", d, raw(0, 3, ["l:" <> s1, s2]), 64, "invalid_node"},
-       {"the digest is checked before the proof", "bad", raw(9, 3, []), 64, "invalid_leaf"},
-       {"the digest is checked before the proof's ranges", "bad", raw(0, 0, []), 64,
-        "invalid_leaf"},
-       {"the path's type is checked before the index", d, raw(9, 3, "not a list"), 64,
-        "invalid_proof"},
-       {"the index is checked before the step cap", d,
-        raw(Bitwise.bsl(1, 40) - 1, Bitwise.bsl(1, 40) - 1, []), 32, "index_out_of_range"},
-       {"the index is checked before the path length", d, raw(3, 3, []), 64,
-        "index_out_of_range"},
-       {"the path length is checked before any node", d, raw(0, 3, ["bad"]), 64,
-        "wrong_path_length"},
-       {"one node short at a high index", d, raw(pow2(40), pow2(40) + 1, []), 64,
-        "wrong_path_length"},
-       {"leaf_index and tree_size past 2^64 - 1", d, raw(pow2(64) + 1, pow2(64), []), 64,
-        "invalid_proof"},
-       {"leaf_index equal to a tree_size past 2^64 - 1", d, raw(pow2(64), pow2(64), []), 64,
-        "invalid_proof"},
-       {"a node that is null", d, raw(0, 3, [s1, nil]), 64, "invalid_node"},
-       {"a node that is a number", d, raw(0, 3, [s1, 7]), 64, "invalid_node"}
-     ] ++
-       for(
-         {label, tail} <- non_hex_tails(),
-         refusal <- [
-           {"64-character digest ending in #{label}", non_hex(d, tail), good, 64, "invalid_leaf"},
-           {"64-character node ending in #{label}", d, raw(0, 3, [s1, non_hex(s2, tail)]), 64,
-            "invalid_node"}
-         ],
-         do: refusal
-       ))
-    |> Enum.map(fn {name, digest, proof, cap, error} ->
       obj([
         {"name", name},
-        {"digest", digest},
+        {"old_root", hex(old_root)},
+        {"proof",
+         obj([
+           {"tree_size_1", m},
+           {"tree_size_2", n},
+           {"consistency_path", Enum.map(path, &hex/1)}
+         ])},
+        {"max_path_length", cap},
+        {"new_root", hex(new_root)},
+        {"binary_hex", hex(binary_form(m, n, path))}
+      ])
+    end
+  end
+
+  # The generator's own check: what it writes as a root is what the RFC's verification
+  # reaches, and what the RFC's tree hash computes.
+  defp checked(reached, expected) when reached == expected, do: reached
+
+  defp checked(reached, expected),
+    do: raise("verification reached #{inspect(reached)}, the tree hash #{inspect(expected)}")
+
+  # The RFC's own loops must fail every refusal they can judge: one refused for its index,
+  # sizes, path length or old root, whose leaf, roots and nodes are 32-byte hashes. (A
+  # value of another length or type is refused by this library's types, before the RFC's
+  # loops could run, and a cap on the path's length is this library's own.)
+  @rfc_errors ~w(index_out_of_range size_out_of_range wrong_path_length old_root_mismatch)
+
+  defp rfc_refuses!({name, leaf, proof, _cap, error} = refusal, :inclusion) do
+    with true <- error in @rfc_errors,
+         {:ok, leaf_hash} <- refusal_leaf(leaf),
+         {:ok, [index, size], path} <-
+           refusal_proof(proof, ["leaf_index", "tree_size"], "inclusion_path") do
+      walk(leaf_hash, index, size, path) == :fail ||
+        raise "RFC 9162 section 2.1.3.2 accepts the refusal #{inspect(name)}"
+    end
+
+    refusal
+  end
+
+  defp rfc_refuses!({name, old_root, proof, _cap, error} = refusal, :consistency) do
+    with true <- error in @rfc_errors,
+         {:ok, old_root} <- refusal_hash(old_root),
+         {:ok, [m, n], path} <-
+           refusal_proof(proof, ["tree_size_1", "tree_size_2"], "consistency_path") do
+      consistency_root(m, n, old_root, path) == :fail ||
+        raise "RFC 9162 section 2.1.4.2 accepts the refusal #{inspect(name)}"
+    end
+
+    refusal
+  end
+
+  defp refusal_leaf({:obj, [{"data_hex", data}]}), do: {:ok, leaf_hash(unhex(data))}
+  defp refusal_leaf({:obj, [{"leaf_hash", hash}]}), do: refusal_hash(hash)
+  defp refusal_leaf(_other), do: :error
+
+  defp refusal_hash(<<_::binary-size(64)>> = text), do: {:ok, unhex(text)}
+  defp refusal_hash(_other), do: :error
+
+  defp refusal_proof({:obj, members}, size_keys, path_key) do
+    members = Map.new(members)
+    sizes = Enum.map(size_keys, &members[&1])
+    hashes = Enum.map(List.wrap(members[path_key]), &refusal_hash/1)
+
+    if Enum.all?(sizes, &(is_integer(&1) and &1 in 0..@max)) and is_list(members[path_key]) and
+         Enum.all?(hashes, &match?({:ok, _}, &1)),
+       do: {:ok, sizes, for({:ok, hash} <- hashes, do: hash)},
+       else: :error
+  end
+
+  # A case about the order of two checks is named "<first> is (or are) checked before
+  # <second>": its input fails both, and the error is the first's. The order is this
+  # library's; another verifier may check the other way round and still refuse.
+  defp order?(name), do: name =~ ~r/ (is|are) checked before /
+
+  # Inputs a verifier must refuse, with the error it names. In a refusal, a path element
+  # or root that is a string of lowercase hex stands for the bytes it spells, whatever
+  # their length; any other JSON value stands for itself.
+  defp inclusion_refusals do
+    s = for i <- 1..3, do: hex(sha256("s#{i}"))
+    [s1, s2, s3] = s
+    leaf = obj([{"data_hex", hex("leaf")}])
+
+    proof = fn index, size, path ->
+      obj([{"leaf_index", index}, {"tree_size", size}, {"inclusion_path", path}])
+    end
+
+    good = proof.(0, 3, [s1, s2])
+    longest = inclusion_path(periodic_tree(), 0, @max) |> Enum.map(&hex/1)
+
+    [
+      {"a leaf that is a number", 7, good, 64, "invalid_leaf"},
+      {"a leaf that is null", nil, good, 64, "invalid_leaf"},
+      {"a leaf hash of 31 bytes", obj([{"leaf_hash", binary_part(s1, 0, 62)}]), good, 64,
+       "invalid_leaf"},
+      {"a leaf hash of 33 bytes", obj([{"leaf_hash", s1 <> "00"}]), good, 64, "invalid_leaf"},
+      {"leaf_index below 0", leaf, proof.(-1, 3, [s1, s2]), 64, "invalid_proof"},
+      {"tree_size past 2^64 - 1", leaf, proof.(0, @max + 1, []), 64, "invalid_proof"},
+      {"leaf_index past 2^64 - 1", leaf, proof.(@max + 1, @max, []), 64, "invalid_proof"},
+      {"leaf_index as a string", leaf, proof.("0", 3, [s1, s2]), 64, "invalid_proof"},
+      {"no inclusion_path member", leaf, obj([{"leaf_index", 0}, {"tree_size", 3}]), 64,
+       "invalid_proof"},
+      {"0.1.0's path member instead", leaf,
+       obj([{"leaf_index", 0}, {"tree_size", 3}, {"path", [s1, s2]}]), 64, "invalid_proof"},
+      {"a path that is not a list", leaf, proof.(0, 3, "not a list"), 64, "invalid_proof"},
+      {"tree_size 0", leaf, proof.(0, 0, []), 64, "index_out_of_range"},
+      {"leaf_index equal to tree_size", leaf, proof.(3, 3, [s1, s2]), 64, "index_out_of_range"},
+      {"leaf_index past tree_size", leaf, proof.(9, 3, [s1, s2]), 64, "index_out_of_range"},
+      {"a 33-node path under a cap of 32", leaf, proof.(0, pow2(33), []), 32, "path_too_long"},
+      {"a whole 3-node path under a cap of 2", leaf, proof.(0, 7, [s1, s2, s3]), 2,
+       "path_too_long"},
+      {"one node short", leaf, proof.(0, 3, [s1]), 64, "wrong_path_length"},
+      {"one node extra", leaf, proof.(0, 3, [s1, s2, s1]), 64, "wrong_path_length"},
+      {"no nodes for two leaves", leaf, proof.(0, 2, []), 64, "wrong_path_length"},
+      {"a node for one leaf", leaf, proof.(0, 1, [s1]), 64, "wrong_path_length"},
+      {"one node short at a high index", leaf, proof.(pow2(40), pow2(40) + 1, []), 64,
+       "wrong_path_length"},
+      {"63 nodes for index 0 of 2^64 - 1 leaves", leaf, proof.(0, @max, Enum.drop(longest, -1)),
+       64, "wrong_path_length"},
+      {"65 nodes for index 0 of 2^64 - 1 leaves", leaf, proof.(0, @max, longest ++ [s1]), 64,
+       "wrong_path_length"},
+      {"a node of 31 bytes", leaf, proof.(0, 3, [s1, binary_part(s2, 0, 62)]), 64,
+       "invalid_node"},
+      {"a node of 33 bytes", leaf, proof.(0, 3, [s1, s2 <> "00"]), 64, "invalid_node"},
+      {"a node of 64 bytes", leaf, proof.(0, 3, [s1, s2 <> s2]), 64, "invalid_node"},
+      {"an empty node", leaf, proof.(0, 3, [s1, ""]), 64, "invalid_node"},
+      {"a node that is null", leaf, proof.(0, 3, [s1, nil]), 64, "invalid_node"},
+      {"a node that is a number", leaf, proof.(0, 3, [s1, 7]), 64, "invalid_node"},
+      {"the leaf is checked before the proof", nil, proof.(9, 3, "x"), 64, "invalid_leaf"},
+      {"the path's type is checked before the index", leaf, proof.(9, 3, "not a list"), 64,
+       "invalid_proof"},
+      {"the index is checked before the cap", leaf, proof.(pow2(40) - 1, pow2(40) - 1, []), 32,
+       "index_out_of_range"},
+      {"the cap is checked before the path length", leaf, proof.(0, pow2(40), [s1]), 32,
+       "path_too_long"},
+      {"the path length is checked before any node", leaf, proof.(0, 3, [7]), 64,
+       "wrong_path_length"},
+      {"the path length is checked before a node's length", leaf,
+       proof.(0, 3, [binary_part(s1, 0, 62)]), 64, "wrong_path_length"}
+    ]
+    |> Enum.map(&rfc_refuses!(&1, :inclusion))
+    |> Enum.map(fn {name, leaf, proof, cap, error} ->
+      obj([
+        {"name", name},
+        {"leaf", leaf},
         {"proof", proof},
-        {"max_steps", cap},
-        {"error", error}
+        {"max_path_length", cap},
+        {"error", error},
+        {"order", order?(name)}
       ])
     end)
   end
 
-  defp raw(index, size, path),
-    do: obj([{"leaf_index", index}, {"tree_size", size}, {"path", path}])
+  defp consistency_refusals do
+    t = tree(for i <- 1..7, do: sha256("leaf#{i}"))
+    [c1, c2, c3, c4] = consistency_path(t, 3, 7) |> Enum.map(&hex/1)
+    old3 = hex(root(t, 3))
+    old4 = hex(root(t, 4))
+    empty = hex(sha256(<<>>))
 
-  # Binary forms the decoder must refuse, with the error it names.
-  defp binary_refusals do
-    [p1, p2] = nodes(2, "s")
-    three = binary(0, 3, [p1, p2])
+    proof = fn m, n, path ->
+      obj([{"tree_size_1", m}, {"tree_size_2", n}, {"consistency_path", path}])
+    end
+
+    good = proof.(3, 7, [c1, c2, c3, c4])
+
+    # The longest proof, from 2^63 - 1 leaves to 2^64 - 1, in the periodic tree.
+    periodic = periodic_tree()
+    big_m = pow2(63) - 1
+    big_old = hex(root(periodic, big_m))
+    [b1, b2 | b_rest] = longest = consistency_path(periodic, big_m, @max) |> Enum.map(&hex/1)
 
     [
-      {"no bytes", <<>>, "wrong_length"},
-      {"15 bytes", :binary.copy(<<0>>, 15), "wrong_length"},
-      {"tree_size 0", binary(0, 0, []), "index_out_of_range"},
-      {"leaf_index equal to tree_size", binary(3, 3, [p1, p2]), "index_out_of_range"},
-      {"one node short", binary(0, 3, [p1]), "wrong_length"},
-      {"one node extra", binary(0, 3, [p1, p2, p1]), "wrong_length"},
-      {"one byte extra", three <> <<0>>, "wrong_length"},
-      {"one byte short", binary_part(three, 0, byte_size(three) - 1), "wrong_length"},
-      {"the index is checked before the path length", binary(3, 3, []), "index_out_of_range"}
+      {"an old root of 31 bytes", binary_part(old3, 0, 62), good, 65, "invalid_root"},
+      {"equal sizes, an empty path and an old root of 31 bytes", binary_part(old3, 0, 62),
+       proof.(3, 3, []), 65, "invalid_root"},
+      {"tree_size_1 below 0", old3, proof.(-1, 7, []), 65, "invalid_proof"},
+      {"tree_size_2 past 2^64 - 1", old3, proof.(3, @max + 1, []), 65, "invalid_proof"},
+      {"tree_size_1 as a string", old3, proof.("3", 7, []), 65, "invalid_proof"},
+      {"no consistency_path member", old3, obj([{"tree_size_1", 3}, {"tree_size_2", 7}]), 65,
+       "invalid_proof"},
+      {"a path that is not a list", old3, proof.(3, 7, "x"), 65, "invalid_proof"},
+      {"from size 0, empty, from the empty root", empty, proof.(0, 7, []), 65,
+       "size_out_of_range"},
+      {"from size 0 to size 0", empty, proof.(0, 0, []), 65, "size_out_of_range"},
+      {"tree_size_1 above tree_size_2", old3, proof.(7, 3, []), 65, "size_out_of_range"},
+      {"tree_size_1 above tree_size_2, with an empty path, one root for both", old4,
+       proof.(4, 3, []), 65, "size_out_of_range"},
+      {"a 42-node path under a cap of 41", old3, proof.(3, pow2(41), []), 41, "path_too_long"},
+      {"a whole 4-node path under a cap of 3", old3, good, 3, "path_too_long"},
+      {"equal sizes with a node", old3, proof.(3, 3, [c1]), 65, "wrong_path_length"},
+      {"one node short", old3, proof.(3, 7, [c1, c2, c3]), 65, "wrong_path_length"},
+      {"one node extra", old3, proof.(3, 7, [c1, c2, c3, c4, c1]), 65, "wrong_path_length"},
+      {"no nodes between different sizes", old3, proof.(3, 7, []), 65, "wrong_path_length"},
+      {"a power-of-two old size with its root included", old4,
+       proof.(4, 7, [old4 | Enum.map(consistency_path(t, 4, 7), &hex/1)]), 65,
+       "wrong_path_length"},
+      {"a node of 31 bytes", old3, proof.(3, 7, [c1, c2, binary_part(c3, 0, 62), c4]), 65,
+       "invalid_node"},
+      {"a node that is null", old3, proof.(3, 7, [c1, nil, c3, c4]), 65, "invalid_node"},
+      {"another old root", old4, good, 65, "old_root_mismatch"},
+      {"the path's nodes swapped", old3, proof.(3, 7, [c2, c1, c3, c4]), 65, "old_root_mismatch"},
+      {"64 nodes from 2^63 - 1 to 2^64 - 1 leaves", big_old,
+       proof.(big_m, @max, Enum.drop(longest, -1)), 65, "wrong_path_length"},
+      {"66 nodes from 2^63 - 1 to 2^64 - 1 leaves", big_old, proof.(big_m, @max, longest ++ [c1]),
+       65, "wrong_path_length"},
+      {"another old root from 2^63 - 1 to 2^64 - 1 leaves", old3, proof.(big_m, @max, longest),
+       65, "old_root_mismatch"},
+      {"the first two nodes swapped from 2^63 - 1 to 2^64 - 1 leaves", big_old,
+       proof.(big_m, @max, [b2, b1 | b_rest]), 65, "old_root_mismatch"},
+      {"the old root is checked before the proof", binary_part(old3, 0, 62), proof.(0, 7, "x"),
+       65, "invalid_root"},
+      {"the sizes are checked before the path length", old3, proof.(0, 7, [c1]), 65,
+       "size_out_of_range"},
+      {"the path length is checked before any node", old3, proof.(3, 7, [7]), 65,
+       "wrong_path_length"},
+      {"the nodes are checked before the old root", old4, proof.(3, 7, [c1, c2, c3, 7]), 65,
+       "invalid_node"},
+      {"the path length is checked before a node's length", old3,
+       proof.(3, 7, [c1, c2, binary_part(c3, 0, 62)]), 65, "wrong_path_length"},
+      {"a node's length is checked before the old root", old4,
+       proof.(3, 7, [c1, c2, binary_part(c3, 0, 62), c4]), 65, "invalid_node"}
     ]
-    |> Enum.map(fn {name, bytes, error} ->
-      obj([{"name", name}, {"binary_hex", hex(bytes)}, {"error", error}])
+    |> Enum.map(&rfc_refuses!(&1, :consistency))
+    |> Enum.map(fn {name, old_root, proof, cap, error} ->
+      obj([
+        {"name", name},
+        {"old_root", old_root},
+        {"proof", proof},
+        {"max_path_length", cap},
+        {"error", error},
+        {"order", order?(name)}
+      ])
     end)
   end
 
-  # Entry sets a tree must refuse to build from.
-  defp entry_refusals do
-    good = hex(digest_of("good"))
-    other = hex(digest_of("other"))
-    e = fn key, digest -> obj([{"key", key}, {"digest", digest}]) end
+  # Binary forms the decoders must refuse, with the error each names.
+  defp binary_refusals do
+    [a, b] = [sha256("s1"), sha256("s2")]
+    three = binary_form(0, 3, [a, b])
 
-    ([
-       {"key of 37 characters", [e.(String.duplicate("k", 37), good)]},
-       {"empty key", [e.("", good)]},
-       {"key with a space", [e.("a b", good)]},
-       {"key with a leading space", [e.(" a", good)]},
-       {"key with a character outside the set", [e.("a/b", good)]},
-       {"key with a non-ASCII character", [e.("é", good)]},
-       {"the same key twice, same digest", [e.("a", good), e.("a", good)]},
-       {"the same key twice, different digests", [e.("a", good), e.("a", other)]},
-       {"uppercase digest", [e.("a", String.upcase(good))]},
-       {"63-character digest", [e.("a", binary_part(good, 0, 63))]},
-       {"65-character digest", [e.("a", good <> "0")]},
-       {"empty digest", [e.("a", "")]},
-       {"62-character digest", [e.("a", binary_part(good, 0, 62))]},
-       {"66-character digest", [e.("a", good <> "ab")]},
-       {"128-character digest", [e.("a", good <> good)]}
-     ] ++
-       for(
-         {label, tail} <- non_hex_tails(),
-         do: {"64-character digest ending in #{label}", [e.("a", non_hex(good, tail))]}
-       ) ++
-       for(
-         char <- [":", "@", "[", "\\", "]", "^", "`", "{", ",", "+"],
-         do: {"key with #{char}, next to the allowed characters", [e.("a" <> char <> "b", good)]}
-       ))
-    |> Enum.map(fn {name, entries} -> obj([{"name", name}, {"entries", entries}]) end)
+    inclusion = [
+      {"no bytes", <<>>, "wrong_length"},
+      {"15 bytes", :binary.copy(<<0>>, 15), "wrong_length"},
+      {"tree_size 0", binary_form(0, 0, []), "index_out_of_range"},
+      {"leaf_index equal to tree_size", binary_form(3, 3, [a, b]), "index_out_of_range"},
+      {"one node short", binary_form(0, 3, [a]), "wrong_length"},
+      {"one node extra", binary_form(0, 3, [a, b, a]), "wrong_length"},
+      {"one byte extra", three <> <<0>>, "wrong_length"},
+      {"one byte short", binary_part(three, 0, byte_size(three) - 1), "wrong_length"},
+      {"the index is checked before the length", binary_form(3, 3, []), "index_out_of_range"}
+    ]
+
+    consistency = [
+      {"no bytes", <<>>, "wrong_length"},
+      {"15 bytes", :binary.copy(<<0>>, 15), "wrong_length"},
+      {"tree_size_1 0", binary_form(0, 3, []), "size_out_of_range"},
+      {"tree_size_1 above tree_size_2", binary_form(4, 3, []), "size_out_of_range"},
+      {"equal sizes with a node", binary_form(3, 3, [a]), "wrong_length"},
+      {"one node short", binary_form(3, 7, [a, b, a]), "wrong_length"},
+      {"one byte extra", binary_form(3, 3, []) <> <<0>>, "wrong_length"},
+      {"the sizes are checked before the length", binary_form(0, 3, [a]), "size_out_of_range"}
+    ]
+
+    for {kind, cases} <- [{"inclusion", inclusion}, {"consistency", consistency}],
+        {name, bytes, error} <- cases do
+      obj([
+        {"name", "#{kind}: #{name}"},
+        {"kind", kind},
+        {"binary_hex", hex(bytes)},
+        {"error", error}
+      ])
+    end
   end
 
-  # Values of exactly 64 characters whose last one or two are not lowercase hex: a
-  # decoder that skips whitespace or stops at the first bad pair would accept them, and
-  # the four single characters sit just outside the ranges 0-9 and a-f.
-  defp non_hex_tails do
-    [{"g", "g"}, {"/", "/"}, {":", ":"}, {"a backtick", "`"}, {"two spaces", "  "}] ++
-      [{"zz", "zz"}, {"a NUL", <<0>>}]
-  end
+  # A hash's text spellings: those a decoder must accept, with the hash, and those it
+  # must refuse.
+  defp hash_text do
+    hash = sha256("text")
+    h = hex(hash)
+    zero = :binary.copy(<<0>>, 32)
+    plus_slash = Base.decode64!("+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/8=")
 
-  defp non_hex(hex, tail), do: binary_part(hex, 0, 64 - byte_size(tail)) <> tail
+    accepts = [
+      {"hex", h, hash},
+      {"base64", Base.encode64(hash), hash},
+      {"base64", Base.encode64(zero), zero},
+      {"base64", Base.encode64(plus_slash), plus_slash}
+    ]
+
+    non_hex =
+      for tail <- ["g", "/", ":", "`", "  ", "zz", <<0>>],
+          do: binary_part(h, 0, 64 - byte_size(tail)) <> tail
+
+    z = Base.encode64(zero)
+
+    refusals =
+      [
+        {"hex", String.upcase(h)},
+        {"hex", h <> "\n"},
+        {"hex", " " <> binary_part(h, 0, 63)},
+        {"hex", binary_part(h, 0, 63)},
+        {"hex", binary_part(h, 0, 62)},
+        {"hex", h <> "ab"},
+        {"hex", ""}
+      ] ++
+        Enum.map(non_hex, &{"hex", &1}) ++
+        [
+          {"base64", binary_part(z, 0, 42) <> "B="},
+          {"base64", binary_part(z, 0, 42) <> "D="},
+          {"base64", Base.url_encode64(plus_slash)},
+          {"base64", Base.encode64(hash, padding: false)},
+          {"base64", Base.encode64(hash) <> "\n"},
+          {"base64", Base.encode64(binary_part(hash, 0, 31))},
+          {"base64", Base.encode64(hash <> <<0>>)},
+          {"base64", h}
+        ]
+
+    obj([
+      {"accepts",
+       for(
+         {encoding, text, bytes} <- accepts,
+         do: obj([{"encoding", encoding}, {"text", text}, {"hash", hex(bytes)}])
+       )},
+      {"refusals",
+       for(
+         {encoding, text} <- refusals,
+         do: obj([{"encoding", encoding}, {"text_hex", hex(text)}])
+       )}
+    ])
+  end
 
   defp document do
     obj([
       {"description",
-       "Known answers for truestamp_merkle: RFC 9162 section 2.1 Merkle Tree Hash and inclusion proofs over entries sorted by key. README.md defines every field; vectors/generate.exs writes this file from the RFC, independently of the library."},
+       "Known answers for truestamp_merkle 0.2: RFC 9162 section 2.1 Merkle trees over leaf data in index order, with inclusion and consistency proofs. README.md defines every field; vectors/generate.exs writes this file from the RFC, independently of the library."},
       {"constants",
        obj([
          {"empty_root", hex(sha256(<<>>))},
-         {"max_steps", 64},
-         {"max_tree_size", 0xFFFF_FFFF_FFFF_FFFF}
+         {"max_inclusion_path", 64},
+         {"max_consistency_path", 65},
+         {"max_tree_size", @max}
        ])},
       {"trees", trees()},
-      {"entry_refusals", entry_refusals()},
-      {"walk_accepts", walk_accepts()},
-      {"walk_refusals", walk_refusals()},
-      {"binary_refusals", binary_refusals()}
+      {"inclusion_accepts", inclusion_accepts()},
+      {"inclusion_refusals", inclusion_refusals()},
+      {"consistency_accepts", consistency_accepts()},
+      {"consistency_refusals", consistency_refusals()},
+      {"binary_refusals", binary_refusals()},
+      {"hash_text", hash_text()}
     ])
   end
 
   # ── Byte-stable JSON ──────────────────────────────────────────────────
   #
   # Objects keep the member order given here. Arrays of strings and objects put one
-  # element per line; an object of scalars with at most two members stays on one line.
+  # element per line, and so do arrays of arrays; an array of scalars stays on one line.
+  # An object of scalars with at most two members stays on one line.
 
   defp obj(members), do: {:obj, members}
 
@@ -443,17 +588,21 @@ defmodule MerkleVectors do
   defp emit([], _indent), do: "[]"
 
   defp emit(list, indent) when is_list(list) do
-    pad = String.duplicate("  ", indent + 1)
-    body = Enum.map_intersperse(list, ",\n", &[pad, emit(&1, indent + 1)])
-    ["[\n", body, "\n", String.duplicate("  ", indent), "]"]
+    if Enum.all?(list, &is_integer/1) do
+      ["[", Enum.map_intersperse(list, ", ", &emit(&1, indent)), "]"]
+    else
+      pad = String.duplicate("  ", indent + 1)
+      body = Enum.map_intersperse(list, ",\n", &[pad, emit(&1, indent + 1)])
+      ["[\n", body, "\n", String.duplicate("  ", indent), "]"]
+    end
   end
 
-  defp emit(value, _indent) when is_binary(value) or is_integer(value), do: JSON.encode!(value)
-  defp emit(nil, _indent), do: "null"
+  defp emit(value, _indent), do: JSON.encode!(value)
 
   defp member({key, value}, indent), do: [JSON.encode!(key), ": ", emit(value, indent)]
 
-  defp scalar?(value), do: is_binary(value) or is_integer(value) or is_nil(value)
+  defp scalar?(value),
+    do: is_binary(value) or is_integer(value) or is_boolean(value) or is_nil(value)
 end
 
 MerkleVectors.main(System.argv())

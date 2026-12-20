@@ -11,28 +11,16 @@
 
 // This program regenerates and checks the truestamp_merkle library's fixture
 // for github.com/google/certificate-transparency-go v1.0.16, the last release
-// that shipped its own RFC 6962 Merkle code (package merkletree). It lives at
-// interop/go/certificate-transparency-go/ in the library, and the fixture at
-// vectors/interop/certificate-transparency-go.json.
+// that shipped its own RFC 6962 Merkle code (package merkletree), and with -ours
+// checks the library's own vectors with that code (ours.go). Its command line
+// and result lines are ours.Main's.
 //
 // Every published value comes out of upstream code that upstream_vectors.go
 // holds byte for byte (verified at run time against vendored copies of the
 // upstream files, whose SHA-256 values are pinned below), and every verdict
-// comes from the module's own merkletree.MerkleVerifier.
-//
-//	go run . -fixtures <path>          check the fixture
-//	go run . -fixtures <path> -write   regenerate the fixture, then check it
-//	go run . -fixtures <path> -ours <path to the library's vectors/merkle.json>
-//	                                   also check the library's own vectors (ours.go)
-//
-// -fixtures is required. On success the program prints one line
-// "OK fixtures github.com/google/certificate-transparency-go@v1.0.16: <counts>"
-// and, with -ours, a second line "OK ours <same>: <counts>", and exits 0.
-// Otherwise it prints one "FAIL fixtures ..." or "FAIL ours ..." line per
-// problem and exits 1. A bad command line (an unknown flag, a missing or empty
-// value, a stray argument) prints the single line "FAIL usage: <reason>" and
-// exits 1; -h prints the usage to stderr and exits 0. Apart from the -fixtures
-// and -ours paths it reads only files inside its own module directory.
+// comes from the module's own merkletree.MerkleVerifier. Apart from the
+// -fixtures and -ours paths it reads only files inside its own module
+// directory.
 package main
 
 import (
@@ -44,15 +32,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -63,6 +49,7 @@ import (
 	"github.com/google/certificate-transparency-go/testdata"
 	"github.com/google/certificate-transparency-go/tls"
 	"github.com/google/certificate-transparency-go/x509util"
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
 const (
@@ -334,7 +321,7 @@ func (MerkleVerifier) VerifyInclusionProof(leafIndex, treeSize int64, proof [][]
 		recErrs = append(recErrs, fmt.Sprintf("line %d: VerifyInclusionProof=%v but VerifyInclusionProofByHash=%v", line, err, errByHash))
 	}
 	c := recCall{line: line, group: -1, modifyIdx: -1, leafIndex: leafIndex, treeSize: treeSize,
-		proof: cloneProof(proof), root: clone(root), leaf: clone(leaf), accepted: err == nil}
+		proof: cloneProof(proof), root: bytes.Clone(root), leaf: bytes.Clone(leaf), accepted: err == nil}
 	if line >= 34 && line <= 119 { // inside verifierCheck
 		c.group = len(recGroups) - 1
 		if line == 82 {
@@ -351,17 +338,10 @@ func (MerkleVerifier) VerifyInclusionProof(leafIndex, treeSize int64, proof [][]
 	return err
 }
 
-func clone(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	return append([]byte{}, b...)
-}
-
 func cloneProof(p [][]byte) [][]byte {
 	out := make([][]byte, len(p))
 	for i := range p {
-		out[i] = clone(p[i])
+		out[i] = bytes.Clone(p[i])
 	}
 	return out
 }
@@ -408,70 +388,13 @@ func groupLabel(g recGroup) (string, error) {
 // builder or prover: MerkleTreeInterface is declared but never implemented)
 // ---------------------------------------------------------------------------
 
-func splitPoint(n int) int {
-	k := 1
-	for k<<1 < n {
-		k <<= 1
-	}
-	return k
-}
+// rfc9162 is the RFC 9162 reference of interop/go/ours, hashing only through the
+// module's hasher.
+var rfc9162 = ours.Reference{Leaf: hasher.HashLeaf, Node: hasher.HashChildren, Empty: hasher.HashEmpty}
 
-// rfcMTH is MTH(D[n]) of RFC 9162 section 2.1.1 at the leaf-hash level.
-func rfcMTH(leafHashes [][]byte) []byte {
-	switch n := len(leafHashes); n {
-	case 0:
-		return hasher.HashEmpty()
-	case 1:
-		return leafHashes[0]
-	default:
-		k := splitPoint(n)
-		return hasher.HashChildren(rfcMTH(leafHashes[:k]), rfcMTH(leafHashes[k:]))
-	}
-}
-
-// rfcPath is PATH(m, D[n]) of RFC 9162 section 2.1.3.1, bottom to top.
-func rfcPath(leafHashes [][]byte, m int) [][]byte {
-	n := len(leafHashes)
-	if n <= 1 {
-		return [][]byte{}
-	}
-	k := splitPoint(n)
-	if m < k {
-		return append(rfcPath(leafHashes[:k], m), rfcMTH(leafHashes[k:]))
-	}
-	return append(rfcPath(leafHashes[k:], m-k), rfcMTH(leafHashes[:k]))
-}
-
-// rfcVerify is RFC 9162 section 2.1.3.2, written from the RFC text, hashing
-// only through the module's HashChildren. It gives the RFC answer that a case
-// carries in rfc9162_valid when the module's verifier disagrees.
-func rfcVerify(leafIndex, treeSize int64, leafHash []byte, path [][]byte, root []byte) bool {
-	if leafIndex < 0 || treeSize < 0 || leafIndex >= treeSize {
-		return false
-	}
-	fn, sn := leafIndex, treeSize-1
-	r := leafHash
-	for _, p := range path {
-		if sn == 0 {
-			return false
-		}
-		if fn&1 == 1 || fn == sn {
-			r = hasher.HashChildren(p, r)
-			if fn&1 == 0 {
-				for fn&1 == 0 && fn != 0 {
-					fn >>= 1
-					sn >>= 1
-				}
-			}
-		} else {
-			r = hasher.HashChildren(r, p)
-		}
-		fn >>= 1
-		sn >>= 1
-	}
-	return sn == 0 && bytes.Equal(r, root)
-}
-
+// rfcVerifyCase is section 2.1.3.2's verdict on a case, where a negative index or
+// size fails: the RFC answer that a case carries in rfc9162_valid when the module's
+// verifier disagrees.
 func rfcVerifyCase(c Inclusion) (bool, error) {
 	leaf, e1 := unhex(c.LeafHash)
 	path, e2 := unhexList(c.Path)
@@ -479,7 +402,7 @@ func rfcVerifyCase(c Inclusion) (bool, error) {
 	if e1 != nil || e2 != nil || e3 != nil {
 		return false, fmt.Errorf("inclusion %q: bad hex", c.Name)
 	}
-	return rfcVerify(c.LeafIndex, c.TreeSize, leaf, path, root), nil
+	return rfc9162.VerifyInclusionInt64(leaf, c.LeafIndex, c.TreeSize, path, root), nil
 }
 
 func rfcDisagreement(c Inclusion) string {
@@ -565,12 +488,12 @@ func scannerFourEntry() (*fourEntrySTH, error) {
 	}
 
 	// RFC 9162 over the module's hasher, and the module's own verifier.
-	rfcRoot := rfcMTH(lh)
+	rfcRoot := rfc9162.MTH(lh)
 	if bytes.Equal(rfcRoot, sthRoot) {
 		return nil, errors.New("FourEntrySTH root equals the RFC 9162 MTH, the notes would be wrong")
 	}
 	for m := range lh {
-		p := rfcPath(lh, m)
+		p := rfc9162.Path(uint64(m), lh)
 		if realVerifier.VerifyInclusionProofByHash(int64(m), 4, p, rfcRoot, lh[m]) != nil {
 			return nil, fmt.Errorf("module verifier rejects FourEntries leaf %d against the RFC 9162 root", m)
 		}
@@ -669,22 +592,6 @@ func vendoredDir() (string, error) {
 		}
 	}
 	return dir, nil
-}
-
-func linkedVersionOK() error {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return errors.New("no build info")
-	}
-	for _, d := range bi.Deps {
-		if d.Path == modulePath {
-			if d.Version != moduleVersion || d.Replace != nil {
-				return fmt.Errorf("linked %s %s (replace %v), want %s", modulePath, d.Version, d.Replace, moduleVersion)
-			}
-			return nil
-		}
-	}
-	return fmt.Errorf("%s not linked", modulePath)
 }
 
 // runInclusionTests runs the two verbatim upstream inclusion test bodies from
@@ -822,7 +729,7 @@ func generate(modDir string) (*Fixture, *genStats, error) {
 			lh = append(lh, hasher.HashLeaf(inputs[i].h))
 		}
 		root := roots[k-1].h
-		if !bytes.Equal(rfcMTH(lh), root) {
+		if !bytes.Equal(rfc9162.MTH(lh), root) {
 			return nil, nil, fmt.Errorf("RFC 9162 MTH over the module's hasher does not give getRoots()[%d]", k-1)
 		}
 		trees = append(trees, Tree{
@@ -905,7 +812,7 @@ func generate(modDir string) (*Fixture, *genStats, error) {
 		}
 		root := roots[n-1].h
 		for m := 0; m < n; m++ {
-			p := rfcPath(lh, m)
+			p := rfc9162.Path(uint64(m), lh)
 			ok := realVerifier.VerifyInclusionProofByHash(int64(m), int64(n), p, root, lh[m]) == nil
 			if !ok {
 				return nil, nil, fmt.Errorf("module verifier rejects generated proof m=%d n=%d", m, n)
@@ -1119,17 +1026,6 @@ func notes(st *genStats) string {
 // Encoding and independent checks
 // ---------------------------------------------------------------------------
 
-func encode(f *Fixture) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(f); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 func unhex(s string) ([]byte, error) { return hex.DecodeString(s) }
 
 func unhexList(ss []string) ([][]byte, error) {
@@ -1208,12 +1104,12 @@ func checkFixture(f *Fixture) (*checkStats, []string) {
 			bad("tree %q: bad hex", t.Name)
 			continue
 		}
-		if !bytes.Equal(rfcMTH(lh), root) {
+		if !bytes.Equal(rfc9162.MTH(lh), root) {
 			bad("tree %q: root not reproduced by RFC 9162 MTH over the module's hasher", t.Name)
 		}
 		// The module's verifier must accept every leaf against this root.
 		for m := range lh {
-			if err := realVerifier.VerifyInclusionProofByHash(int64(m), t.TreeSize, rfcPath(lh, m), root, lh[m]); err != nil {
+			if err := realVerifier.VerifyInclusionProofByHash(int64(m), t.TreeSize, rfc9162.Path(uint64(m), lh), root, lh[m]); err != nil {
 				bad("tree %q: module verifier rejects leaf %d against the root: %v", t.Name, m, err)
 			}
 		}
@@ -1243,7 +1139,7 @@ func checkFixture(f *Fixture) (*checkStats, []string) {
 		// The RFC 9162 section 2.1.3.2 answer: where it differs from the
 		// module's, the case must carry it in rfc9162_valid and discrepancies
 		// must record it.
-		switch rfc := rfcVerify(c.LeafIndex, c.TreeSize, leaf, path, root); {
+		switch rfc := rfc9162.VerifyInclusionInt64(leaf, c.LeafIndex, c.TreeSize, path, root); {
 		case rfc != accepted && (c.RFC9162Valid == nil || *c.RFC9162Valid != rfc || !mentions(f.Discrepancies, c.Name)):
 			bad("inclusion %q: module verifier says %v, RFC 9162 2.1.3.2 says %v, and rfc9162_valid/discrepancies do not record it", c.Name, accepted, rfc)
 		case rfc == accepted && c.RFC9162Valid != nil:
@@ -1258,7 +1154,7 @@ func checkFixture(f *Fixture) (*checkStats, []string) {
 			lhs, ok := treeLeaves[treeKey{c.TreeSize, c.Root}]
 			if !ok || c.LeafIndex < 0 || c.LeafIndex >= int64(len(lhs)) || lhs[c.LeafIndex] != c.LeafHash {
 				bad("inclusion %q: no fixture tree holds this leaf at this index under this root", c.Name)
-			} else if lb, err := unhexList(lhs); err != nil || !equalProofs(rfcPath(lb, int(c.LeafIndex)), path) {
+			} else if lb, err := unhexList(lhs); err != nil || !slices.EqualFunc(rfc9162.Path(uint64(c.LeafIndex), lb), path, bytes.Equal) {
 				bad("inclusion %q: path differs from RFC 9162 PATH", c.Name)
 			}
 		} else {
@@ -1300,41 +1196,18 @@ func mentions(list []string, name string) bool {
 	return false
 }
 
-func equalProofs(a, b [][]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !bytes.Equal(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
+// The program parses its own flag set, not flag.CommandLine: the imported
+// github.com/google/certificate-transparency-go root package registers
+// -allow_verification_with_non_compliant_keys on flag.CommandLine at init
+// (signatures.go:33), and that flag is neither accepted nor listed here.
+func main() {
+	ours.Main(ours.Program{Name: "certificate-transparency-go", ID: modulePath + "@" + moduleVersion, Fixtures: checkFixtures, Ours: checkOurs})
 }
 
-func firstDiff(a, b []byte) string {
-	al := strings.Split(string(a), "\n")
-	bl := strings.Split(string(b), "\n")
-	for i := 0; i < len(al) || i < len(bl); i++ {
-		var x, y string
-		if i < len(al) {
-			x = al[i]
-		}
-		if i < len(bl) {
-			y = bl[i]
-		}
-		if x != y {
-			return fmt.Sprintf("line %d: file has %.200q, regeneration has %.200q", i+1, x, y)
-		}
-	}
-	return "no line differs"
-}
-
-// checkMain regenerates the fixture (rewriting the file first when write is
-// set) and checks the file at abs. It returns the counts for the OK line, or
-// the problems.
-func checkMain(abs string, write bool) (string, []string) {
-	if err := linkedVersionOK(); err != nil {
+// checkFixtures regenerates the fixture, writing it to path first with write, and
+// checks the file at path.
+func checkFixtures(path string, write bool) (string, []string) {
+	if err := ours.Linked(modulePath, moduleVersion); err != nil {
 		return "", []string{err.Error()}
 	}
 	upDir, err := vendoredDir()
@@ -1345,167 +1218,17 @@ func checkMain(abs string, write bool) (string, []string) {
 	if err != nil {
 		return "", []string{"generation: " + err.Error()}
 	}
-	want, err := encode(gen)
-	if err != nil {
-		return "", []string{"encode: " + err.Error()}
-	}
-	if write {
-		if err := os.WriteFile(abs, want, 0o644); err != nil {
-			return "", []string{"write: " + err.Error()}
-		}
-	}
-
-	got, err := os.ReadFile(abs)
-	if err != nil {
-		return "", []string{fmt.Sprintf("read %s: %v", abs, err)}
-	}
 	var f Fixture
-	dec := json.NewDecoder(bytes.NewReader(got))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return "", []string{fmt.Sprintf("parse %s: %v", abs, err)}
+	raw, problems := ours.ReadFixture(path, ours.Encode(gen), write, 0, &f)
+	if raw == nil {
+		return "", problems
 	}
 	cst, errs := checkFixture(&f)
-	if !bytes.Equal(got, want) {
-		errs = append(errs, "fixture file is not what the upstream vectors and the module regenerate: "+firstDiff(got, want))
-	}
-	if bytes.ContainsRune(got, '\u2014') {
-		errs = append(errs, "fixture file contains an em dash")
-	}
-	if len(errs) > 0 {
-		return "", errs
+	problems = append(problems, errs...)
+	if bytes.ContainsRune(raw, '\u2014') {
+		problems = append(problems, "fixture file contains an em dash")
 	}
 	return fmt.Sprintf("empty_root 1, hash_checks %d, trees %d, inclusion %d (published %d, generated %d; valid %d, invalid %d), RFC 9162 agreement %d/%d, discrepancies %d, deviations %d, verbatim upstream blocks %d, vendored upstream files %d, consistency proofs %d/%d",
 		len(f.HashChecks), len(f.Trees), len(f.Inclusion), cst.published, cst.generated,
-		cst.valid, cst.invalid, gst.rfcAgree, gst.cases, len(f.Discrepancies), len(f.Deviations), gst.blocks, len(vendoredSHA256), gst.consistencyOK, gst.consistencyAll), nil
-}
-
-// guarded runs a check and turns a panic into a problem, so that no input can
-// end the program with a Go panic (exit status 2) instead of FAIL lines.
-func guarded(check func() (string, []string)) (counts string, problems []string) {
-	defer func() {
-		if r := recover(); r != nil {
-			counts, problems = "", []string{fmt.Sprintf("internal error: %v", r)}
-		}
-	}()
-	return check()
-}
-
-const programName = "certificate-transparency-go"
-
-const usageText = `usage: go run . -fixtures <path> [-write] [-ours <path>]
-
-  -fixtures <path>  the fixture to check (required); in the library it is
-                    ../../../vectors/interop/certificate-transparency-go.json
-  -write            regenerate the fixture from the upstream vectors and the
-                    module, then check it
-  -ours <path>      also check the truestamp_merkle library's own vectors,
-                    ../../../vectors/merkle.json, with the module
-`
-
-// oneLine folds a message onto a single output line.
-func oneLine(s string) string {
-	return strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
-}
-
-// parseArgs reads the command line. It returns the fixture path, the -ours
-// path ("" when not given) and -write, or help=true for -h, or the reason the
-// command line is not usable.
-func parseArgs(args []string) (fixtures, ours string, write, help bool, usageErr string) {
-	fs := flag.NewFlagSet(programName, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.Usage = func() {}
-	fixturesFlag := fs.String("fixtures", "", "")
-	oursFlag := fs.String("ours", "", "")
-	writeFlag := fs.Bool("write", false, "")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return "", "", false, true, ""
-		}
-		return "", "", false, false, err.Error()
-	}
-	if fs.NArg() != 0 {
-		return "", "", false, false, fmt.Sprintf("unexpected argument %q", fs.Arg(0))
-	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	switch {
-	case !set["fixtures"]:
-		return "", "", false, false, "-fixtures <path> is required"
-	case *fixturesFlag == "":
-		return "", "", false, false, "-fixtures needs a non-empty path"
-	case set["ours"] && *oursFlag == "":
-		return "", "", false, false, "-ours needs a non-empty path"
-	}
-	return *fixturesFlag, *oursFlag, *writeFlag, false, ""
-}
-
-// The program parses its own flag set, not flag.CommandLine: the imported
-// github.com/google/certificate-transparency-go root package registers
-// -allow_verification_with_non_compliant_keys on flag.CommandLine at init
-// (signatures.go:33), and that flag is neither accepted nor listed here.
-func main() {
-	os.Exit(run(os.Args[1:]))
-}
-
-// run returns the exit status. Every phase is guarded, so a panic anywhere
-// becomes one FAIL line and exit status 1.
-func run(args []string) (status int) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Println("FAIL usage: internal error: " + oneLine(fmt.Sprint(r)))
-			status = 1
-		}
-	}()
-	id := modulePath + "@" + moduleVersion
-
-	fixtures, ours, write, help, usageErr := parseArgs(args)
-	if help {
-		fmt.Fprint(os.Stderr, usageText)
-		return 0
-	}
-	if usageErr != "" {
-		fmt.Println("FAIL usage: " + oneLine(usageErr))
-		return 1
-	}
-	// Both paths are made absolute before the fixture check changes directory.
-	abs, err := filepath.Abs(fixtures)
-	if err != nil {
-		fmt.Println("FAIL usage: -fixtures: " + oneLine(err.Error()))
-		return 1
-	}
-	oursAbs := ""
-	if ours != "" {
-		if oursAbs, err = filepath.Abs(ours); err != nil {
-			fmt.Println("FAIL usage: -ours: " + oneLine(err.Error()))
-			return 1
-		}
-	}
-
-	failed := false
-	report := func(phase, counts string, problems []string) {
-		if len(problems) == 0 {
-			fmt.Printf("OK %s %s: %s\n", phase, id, oneLine(counts))
-			return
-		}
-		failed = true
-		const maxLines = 50
-		for i, p := range problems {
-			if i == maxLines {
-				fmt.Printf("FAIL %s %s: %d more problems not shown\n", phase, id, len(problems)-maxLines)
-				break
-			}
-			fmt.Printf("FAIL %s %s: %s\n", phase, id, oneLine(p))
-		}
-	}
-	counts, problems := guarded(func() (string, []string) { return checkMain(abs, write) })
-	report("fixtures", counts, problems)
-	if oursAbs != "" {
-		counts, problems := guarded(func() (string, []string) { return checkOurs(oursAbs) })
-		report("ours", counts, problems)
-	}
-	if failed {
-		return 1
-	}
-	return 0
+		cst.valid, cst.invalid, gst.rfcAgree, gst.cases, len(f.Discrepancies), len(f.Deviations), gst.blocks, len(vendoredSHA256), gst.consistencyOK, gst.consistencyAll), problems
 }

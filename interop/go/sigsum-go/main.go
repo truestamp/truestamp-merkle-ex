@@ -3,45 +3,36 @@
 //
 // The fixture entry names built here quote short expressions and line
 // references from sigsum.org/sigsum-go@v0.14.1 (pkg/merkle/tree_test.go,
-// pkg/proof/proof_test.go, tests/sigsum-submit-test, doc/tools.md),
+// pkg/merkle/verify.go, pkg/proof/proof_test.go, tests/sigsum-submit-test,
+// doc/tools.md),
 // BSD-2-Clause, Copyright (c) 2021, The Sigsum Project Authors. The license
 // text is LICENSE-sigsum-go in this directory; NOTICE lists it.
 
-// This program builds and checks the sigsum-go interop fixture file, and
-// checks the truestamp_merkle library's own known answers with sigsum-go. In
-// the truestamp_merkle repository it is interop/go/sigsum-go/, the fixture
-// file is vectors/interop/sigsum-go.json and the library's known answers are
-// vectors/merkle.json. From the program directory:
+// This program builds and checks the sigsum-go interop fixture file, and with
+// -ours checks the truestamp_merkle library's own known answers with sigsum-go
+// (ours.go). In the truestamp_merkle repository it is interop/go/sigsum-go/,
+// the fixture file is vectors/interop/sigsum-go.json and the library's known
+// answers are vectors/merkle.json. Its command line and result lines are
+// ours.Main's.
 //
-//	go run . -fixtures ../../../vectors/interop/sigsum-go.json            check the fixture file
-//	go run . -fixtures ../../../vectors/interop/sigsum-go.json -write     regenerate it, then check it
-//	go run . -fixtures <path> -ours ../../../vectors/merkle.json          also check the library's known answers
-//
-// -fixtures is required. It prints "OK fixtures sigsum.org/sigsum-go@v0.14.1:
-// <counts>" and, with -ours, "OK ours sigsum.org/sigsum-go@v0.14.1: <counts>",
-// or one "FAIL fixtures ", "FAIL ours " or "FAIL usage: " line per problem,
-// and exits 1 on any failure. The program reads nothing but the -fixtures
-// and -ours files: every upstream literal it uses is copied into upstream.go
-// (BSD-2-Clause, see LICENSE-sigsum-go and NOTICE), and
-// every value is computed or checked with sigsum.org/sigsum-go v0.14.1's own
-// functions (merkle.HashLeafNode, merkle.HashInteriorNode,
-// merkle.HashEmptyTree, merkle.Tree, merkle.VerifyInclusion,
+// The program reads nothing but the -fixtures and -ours files: every upstream
+// literal it uses is copied into upstream.go (BSD-2-Clause, see
+// LICENSE-sigsum-go and NOTICE), and every value is computed or checked with
+// sigsum.org/sigsum-go v0.14.1's own functions (merkle.HashLeafNode,
+// merkle.HashInteriorNode, merkle.HashEmptyTree, merkle.Tree with
+// ProveInclusion and ProveConsistency, merkle.VerifyInclusion,
 // merkle.VerifyInclusionTail, merkle.VerifyConsistency, types.Leaf,
-// proof.SigsumProof, requests.Leaf, policy.ParseConfig). reference.go is an
-// independent RFC 9162 reference used only to confirm that sigsum's
-// verdicts, roots and paths are the RFC 9162 ones.
+// proof.SigsumProof, requests.Leaf, policy.ParseConfig). The independent RFC 9162
+// reference of interop/go/ours (reference.go) is used only to confirm that
+// sigsum's verdicts, roots, paths and consistency proofs are the RFC 9162 ones,
+// and to give rfc9162_valid where a verdict is not.
 package main
 
 import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"os"
 	"slices"
 	"strings"
 
@@ -51,6 +42,8 @@ import (
 	"sigsum.org/sigsum-go/pkg/proof"
 	"sigsum.org/sigsum-go/pkg/requests"
 	"sigsum.org/sigsum-go/pkg/types"
+
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
 const (
@@ -58,7 +51,18 @@ const (
 	version        = "v0.14.1"
 	license        = "BSD-2-Clause"
 	ivPrefix       = "generated: pkg/merkle/tree_test.go TestInclusionValid seed 17 "
+	cvPrefix       = "generated: pkg/merkle/tree_test.go TestConsistencyValid seed 18 "
 	dupPrefix      = "generated: duplicate-leaf tree "
+	probePrefix    = "generated: probe "
+
+	// The subsets of TestInclusionValid and TestConsistencyValid in the file:
+	// every pair up to these tree sizes, then the boundary pairs of the larger
+	// trees (see selectPairs and selectConsistencyPairs).
+	ivAllUpTo = 16
+	cvAllUpTo = 12
+
+	// maxFixtureBytes is the size budget of the fixture file (1.5 MB).
+	maxFixtureBytes = 1_500_000
 )
 
 // ---------------------------------------------------------------------------
@@ -99,18 +103,31 @@ type Inclusion struct {
 	UpstreamExpectation string   `json:"upstream_expectation"`
 }
 
+type Consistency struct {
+	Name                string   `json:"name"`
+	TreeSize1           uint64   `json:"tree_size_1"`
+	TreeSize2           uint64   `json:"tree_size_2"`
+	Root1               string   `json:"root_1"`
+	Root2               string   `json:"root_2"`
+	Path                []string `json:"path"`
+	Valid               bool     `json:"valid"`
+	RFC9162Valid        *bool    `json:"rfc9162_valid,omitempty"`
+	UpstreamExpectation string   `json:"upstream_expectation"`
+}
+
 type Fixture struct {
-	Implementation string      `json:"implementation"`
-	Version        string      `json:"version"`
-	License        string      `json:"license"`
-	Sources        []string    `json:"sources"`
-	EmptyRoot      *string     `json:"empty_root"`
-	HashChecks     []HashCheck `json:"hash_checks"`
-	Trees          []Tree      `json:"trees"`
-	Inclusion      []Inclusion `json:"inclusion"`
-	Deviations     []string    `json:"deviations"`
-	Discrepancies  []string    `json:"discrepancies"`
-	Notes          string      `json:"notes"`
+	Implementation string        `json:"implementation"`
+	Version        string        `json:"version"`
+	License        string        `json:"license"`
+	Sources        []string      `json:"sources"`
+	EmptyRoot      *string       `json:"empty_root"`
+	HashChecks     []HashCheck   `json:"hash_checks"`
+	Trees          []Tree        `json:"trees"`
+	Inclusion      []Inclusion   `json:"inclusion"`
+	Consistency    []Consistency `json:"consistency"`
+	Deviations     []string      `json:"deviations"`
+	Discrepancies  []string      `json:"discrepancies"`
+	Notes          string        `json:"notes"`
 }
 
 // ---------------------------------------------------------------------------
@@ -130,49 +147,29 @@ func hexPath(p []crypto.Hash) []string {
 	return out
 }
 
-func toH32s(p []crypto.Hash) []h32 {
-	out := make([]h32, len(p))
-	for i, h := range p {
-		out[i] = h32(h)
-	}
-	return out
-}
-
 // verify is the implementation's verdict: merkle.VerifyInclusion returns nil.
 func verify(leaf crypto.Hash, index, size uint64, root crypto.Hash, path []crypto.Hash) bool {
 	return merkle.VerifyInclusion(&leaf, index, size, &root, slices.Clone(path)) == nil
 }
 
-// split is the largest power of two smaller than n (n >= 2).
-func split(n int) int { return refSplit(n) }
-
-// sigsumMTH is the RFC 9162 section 2.1.1 recursion with sigsum's own hash
-// functions. merkle.Tree cannot hold a tree with duplicate leaves (its
-// AddLeafHash refuses a leaf hash it already has), so such trees are built
-// with this and sigsumPath, and checked with merkle.VerifyInclusion and
-// merkle.VerifyInclusionTail. The shape code is ours; every hash is sigsum's.
-func sigsumMTH(leaves []crypto.Hash) crypto.Hash {
-	switch len(leaves) {
-	case 0:
-		return merkle.HashEmptyTree()
-	case 1:
-		return leaves[0]
-	}
-	k := split(len(leaves))
-	return node(sigsumMTH(leaves[:k]), sigsumMTH(leaves[k:]))
+// verifyConsistency is the implementation's verdict: merkle.VerifyConsistency
+// returns nil. A panic (verify.go:86, for some size1 > size2) is a refusal.
+func verifyConsistency(size1, size2 uint64, root1, root2 crypto.Hash, path []crypto.Hash) bool {
+	return consistencyError(size1, size2, root1, root2, path) == nil
 }
 
-// sigsumPath is RFC 9162 section 2.1.3.1 PATH(m, D[n]), bottom to top, with
-// sigsum's own hash functions.
-func sigsumPath(m int, leaves []crypto.Hash) []crypto.Hash {
-	if len(leaves) <= 1 {
-		return []crypto.Hash{}
-	}
-	k := split(len(leaves))
-	if m < k {
-		return append(sigsumPath(m, leaves[:k]), sigsumMTH(leaves[k:]))
-	}
-	return append(sigsumPath(m-k, leaves[k:]), sigsumMTH(leaves[:k]))
+func consistencyError(size1, size2 uint64, root1, root2 crypto.Hash, path []crypto.Hash) error {
+	return noPanic(func() error { return merkle.VerifyConsistency(size1, size2, &root1, &root2, slices.Clone(path)) })
+}
+
+// noPanic runs a verifier, turning a panic into its error.
+func noPanic(verify func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return verify()
 }
 
 // firstDuplicate is the index of the first leaf hash that already occurs
@@ -416,6 +413,29 @@ func materializeInclusionValid() ([]ivCase, []string) {
 	return cases, errs
 }
 
+// ---------------------------------------------------------------------------
+// TestConsistencyValid, materialized
+
+type cvCase struct {
+	m, n              int
+	bitToFlip, target int // -1, -1 for the unmodified proof; target is upstream's hashToFlip
+	oldRoot, newRoot  crypto.Hash
+	proof             []crypto.Hash
+}
+
+// materializeConsistencyValid runs the adapted upstream test and returns every
+// recorded case in upstream order (for each (m, n): the proof, then its
+// corruption unless upstream skips it), plus any assertion upstream would
+// have reported.
+func materializeConsistencyValid() ([]cvCase, []string) {
+	var errs []string
+	var cases []cvCase
+	testConsistencyValid(fatalT{errs: &errs}, func(m, n int, oldRoot, newRoot crypto.Hash, p []crypto.Hash, bitToFlip, hashToFlip int) {
+		cases = append(cases, cvCase{m: m, n: n, bitToFlip: bitToFlip, target: hashToFlip, oldRoot: oldRoot, newRoot: newRoot, proof: p})
+	})
+	return cases, errs
+}
+
 // selectPairs picks the deterministic subset of TestInclusionValid (i, n)
 // pairs that goes into the file; see the notes for the rule.
 // It also returns how many pairs the coverage step added and how many
@@ -427,10 +447,10 @@ func selectPairs(cases []ivCase) (map[[2]int]bool, int, int) {
 			continue
 		}
 		i, n := c.i, c.n
-		keep := n <= 32
-		if n > 32 {
-			k := split(n)
-			keep = i == 0 || i == k-1 || i == k || i == n-1
+		keep := n <= ivAllUpTo
+		if n > ivAllUpTo {
+			k := int(ours.Split(uint64(n)))
+			keep = i == k-1 || i == k || i == n-1
 		}
 		if keep {
 			sel[[2]int{i, n}] = true
@@ -460,6 +480,85 @@ func selectPairs(cases []ivCase) (map[[2]int]bool, int, int) {
 		}
 	}
 	return sel, added, len(all)
+}
+
+// selectConsistencyPairs picks the deterministic subset of
+// TestConsistencyValid (m, n) pairs that goes into the file; see the notes
+// for the rule. It also returns how many pairs the coverage step added and
+// how many (path length, flip target) classes the full run has.
+func selectConsistencyPairs(cases []cvCase) (map[[2]int]bool, int, int) {
+	sel := map[[2]int]bool{}
+	for _, c := range cases {
+		if c.bitToFlip >= 0 {
+			continue
+		}
+		m, n := c.m, c.n
+		keep := n <= cvAllUpTo
+		if n > cvAllUpTo {
+			k := int(ours.Split(uint64(n)))
+			keep = m == 1 || m == k || m == k+1 || m == n-1
+		}
+		if keep {
+			sel[[2]int{m, n}] = true
+		}
+	}
+	type class struct{ pathLen, target int }
+	covered := map[class]bool{}
+	for _, c := range cases {
+		if c.bitToFlip >= 0 && sel[[2]int{c.m, c.n}] {
+			covered[class{len(c.proof), c.target}] = true
+		}
+	}
+	all := map[class]bool{}
+	added := 0
+	for _, c := range cases {
+		if c.bitToFlip < 0 {
+			continue
+		}
+		k := class{len(c.proof), c.target}
+		all[k] = true
+		if !covered[k] {
+			covered[k] = true
+			sel[[2]int{c.m, c.n}] = true
+			added++
+		}
+	}
+	return sel, added, len(all)
+}
+
+func consistencyFlipDesc(c cvCase) string {
+	switch c.target {
+	case 0:
+		return fmt.Sprintf("bitToFlip=%d hashToFlip=0 (flips bit %d of the old root)", c.bitToFlip, c.bitToFlip)
+	case 1:
+		return fmt.Sprintf("bitToFlip=%d hashToFlip=1 (flips bit %d of the new root)", c.bitToFlip, c.bitToFlip)
+	}
+	return fmt.Sprintf("bitToFlip=%d hashToFlip=%d (flips bit %d of path[%d])", c.bitToFlip, c.target, c.bitToFlip, c.target-2)
+}
+
+// consistencyCase is a consistency entry with merkle.VerifyConsistency's
+// verdict, and RFC 9162's where it differs.
+func consistencyCase(name string, size1, size2 uint64, root1, root2 crypto.Hash, path []crypto.Hash, upstream string) Consistency {
+	c := Consistency{
+		Name: name, TreeSize1: size1, TreeSize2: size2, Root1: hh(root1), Root2: hh(root2),
+		Path: hexPath(path), Valid: verifyConsistency(size1, size2, root1, root2, path),
+		UpstreamExpectation: upstream,
+	}
+	if ref := refVerifyConsistency(size1, size2, root1, root2, path); ref != c.Valid {
+		c.RFC9162Valid = &ref
+	}
+	return c
+}
+
+// prefixRoots is merkle.Tree's root at every size 0..len(leaves).
+func prefixRoots(leaves []crypto.Hash) []crypto.Hash {
+	t := merkle.NewTree()
+	roots := []crypto.Hash{t.GetRootHash()}
+	for i := range leaves {
+		t.AddLeafHash(&leaves[i])
+		roots = append(roots, t.GetRootHash())
+	}
+	return roots
 }
 
 func flipDesc(c ivCase) string {
@@ -723,7 +822,6 @@ func build() (*Fixture, error) {
 
 	// Inclusion: the TestInclusionValid subset.
 	sel, added, classes := selectPairs(cases)
-	f.Notes = fmt.Sprintf(notesFormat, len(sel), 2*len(sel), added, classes)
 	for _, c := range cases {
 		if !sel[[2]int{c.i, c.n}] {
 			continue
@@ -745,7 +843,124 @@ func build() (*Fixture, error) {
 			UpstreamExpectation: exp,
 		})
 	}
+
+	// Consistency: TestConsistency's rows over newLeaves(7). The two rows
+	// ProveConsistency refuses ({6, 8} and {7, 6}) become probes below.
+	roots7 := prefixRoots(hashes7)
+	rows := testConsistencyTable()
+	rowPaths := []string{"[hashes[2], hashes[3], h01, h456]", "[h456]", "[h45, hashes[6], h0123]", "", "",
+		"[], the empty proof from size 0", "[], the empty proof between equal sizes"}
+	for i, row := range rows {
+		if row.path == nil {
+			continue
+		}
+		name := fmt.Sprintf("published: pkg/merkle/tree_test.go:256-298 TestConsistency {%d, %d} (line %d): ProveConsistency(%d, %d) over newLeaves(7) is %s; roots merkle.Tree's at sizes %d and %d; TestConsistencyValid asserts the proof verifies",
+			row.m, row.n, 275+i, row.m, row.n, rowPaths[i], row.m, row.n)
+		f.Consistency = append(f.Consistency, consistencyCase(name, row.m, row.n, roots7[row.m], roots7[row.n], row.path, "valid"))
+	}
+
+	// Consistency: the doc/tools.md tree heads, size 3 then size 4.
+	f.Consistency = append(f.Consistency, consistencyCase(
+		"generated: doc/tools.md:430-441 and 446-466: from the size 3 tree head (root_hash line 436) to the size 4 tree head (line 460), path [size 3 leaf hash, size 4 leaf hash, size 3 node_hash (line 440)], RFC 9162 PROOF(3, D[4]) put together from the two inclusion proofs; the doc asserts nothing about it",
+		3, 4, d3.sp.TreeHead.RootHash, d4.sp.TreeHead.RootHash,
+		[]crypto.Hash{d3.leafHash, d4.leafHash, d3.sp.Inclusion.Path[0]}, "none"))
+
+	// Consistency: structural probes on TestConsistency's tree.
+	f.Consistency = append(f.Consistency, consistencyProbes(hashes7, roots7, rows)...)
+
+	// Consistency: the duplicate-leaf tree, from every size to its own.
+	for m := 1; m <= len(dl); m++ {
+		f.Consistency = append(f.Consistency, consistencyCase(
+			fmt.Sprintf("%sconsistency from size %d to %d: RFC 9162 PROOF built with sigsum's hash functions, verified with merkle.VerifyConsistency", dupPrefix, m, len(dl)),
+			uint64(m), uint64(len(dl)), sigsumMTH(dl[:m]), dupRoot, sigsumProof(m, dl), "none"))
+	}
+
+	// Consistency: the TestConsistencyValid subset.
+	ccases, cerrs := materializeConsistencyValid()
+	if len(cerrs) > 0 {
+		return nil, fmt.Errorf("TestConsistencyValid assertions failed: %v", cerrs[0])
+	}
+	csel, cadded, cclasses := selectConsistencyPairs(ccases)
+	ckept := 0
+	for _, c := range ccases {
+		if !csel[[2]int{c.m, c.n}] {
+			continue
+		}
+		ckept++
+		name := fmt.Sprintf("%sm=%d n=%d: ProveConsistency proof", cvPrefix, c.m, c.n)
+		exp := "valid"
+		if c.bitToFlip >= 0 {
+			name = fmt.Sprintf("%sm=%d n=%d: %s", cvPrefix, c.m, c.n, consistencyFlipDesc(c))
+			exp = "invalid"
+		}
+		f.Consistency = append(f.Consistency, consistencyCase(name, uint64(c.m), uint64(c.n), c.oldRoot, c.newRoot, c.proof, exp))
+	}
+
+	ccorrupt := 0
+	for _, c := range ccases {
+		if c.bitToFlip >= 0 {
+			ccorrupt++
+		}
+	}
+	f.Notes = notes(
+		subsetStats{pairs: len(sel), cases: 2 * len(sel), allUpTo: ivAllUpTo, allPairs: ivAllUpTo * (ivAllUpTo + 1) / 2,
+			added: added, classes: classes, corruptions: len(cases) / 2, full: len(cases)},
+		subsetStats{pairs: len(csel), cases: ckept, allUpTo: cvAllUpTo, allPairs: (cvAllUpTo + 1) * (cvAllUpTo + 2) / 2,
+			added: cadded, classes: cclasses, corruptions: ccorrupt, full: len(ccases)})
 	return f, nil
+}
+
+// consistencyProbes builds generated consistency probes on TestConsistency's
+// tree, newLeaves(7), from its published paths and merkle.Tree's roots.
+// Upstream asserts nothing about them; each verdict is
+// merkle.VerifyConsistency's, and rfc9162_valid is set where RFC 9162 differs.
+func consistencyProbes(h []crypto.Hash, R []crypto.Hash, rows []consistencyRow) []Consistency {
+	var out []Consistency
+	add := func(name string, size1, size2 uint64, root1, root2 crypto.Hash, path []crypto.Hash) {
+		out = append(out, consistencyCase(probePrefix+name, size1, size2, root1, root2, path, "none"))
+	}
+	_, h01, _, h0123, h45, h456 := testConsistencyNodes()
+	p37, p67 := rows[0].path, rows[2].path
+	on37 := "on TestConsistency {3, 7} (tree_test.go:275), path [hashes[2], hashes[3], h01, h456]"
+	add(on37+": a node changed, h456 replaced by h45", 3, 7, R[3], R[7], []crypto.Hash{h[2], h[3], h01, h45})
+	add(on37+": the last node dropped", 3, 7, R[3], R[7], p37[:3])
+	add(on37+": the first node dropped", 3, 7, R[3], R[7], p37[1:])
+	add(on37+": a node added, h456 again at the end", 3, 7, R[3], R[7], []crypto.Hash{h[2], h[3], h01, h456, h456})
+	add(on37+": the first two nodes swapped", 3, 7, R[3], R[7], []crypto.Hash{h[3], h[2], h01, h456})
+	add(on37+": the last two nodes swapped", 3, 7, R[3], R[7], []crypto.Hash{h[2], h[3], h456, h01})
+	add(on37+": the old root of size 4 instead of size 3", 3, 7, R[4], R[7], p37)
+	add(on37+": the new root of size 6 instead of size 7", 3, 7, R[3], R[6], p37)
+	add(on37+": the two roots swapped", 3, 7, R[7], R[3], p37)
+	add(on37+": tree_size_1 2", 2, 7, R[3], R[7], p37)
+	add(on37+": tree_size_1 4", 4, 7, R[3], R[7], p37)
+	add(on37+": tree_size_2 6 with the size 7 root, accepted by sigsum and by RFC 9162 alike: PROOF(3, D[6]) has the same shape, and 2.1.4.2 checks the roots, the sizes only through that shape", 3, 6, R[3], R[7], p37)
+	on47 := "on TestConsistency {4, 7} (tree_test.go:276), path [h456]"
+	add(on47+": the old root h0123 put in front, as 2.1.4.2 step 2 does itself for a power-of-two old size", 4, 7, R[4], R[7], []crypto.Hash{h0123, h456})
+	add(on47+": the empty path", 4, 7, R[4], R[7], []crypto.Hash{})
+	add("on TestConsistency {6, 8} (tree_test.go:278), which ProveConsistency refuses for a 7-leaf tree: the {6, 7} proof [h45, hashes[6], h0123] and roots claimed as 6 to 8, accepted by sigsum and by RFC 9162 alike, since PROOF(6, D[8]) has the same shape", 6, 8, R[6], R[7], p67)
+	on76 := "on TestConsistency {7, 6} (tree_test.go:279), which ProveConsistency refuses (m > n), with the size 7 and size 6 roots"
+	add(on76+": the empty path, refused for its length (merkle.VerifyConsistency asks for 4 nodes)", 7, 6, R[7], R[6], []crypto.Hash{})
+	add(on76+": the 4 nodes [h45, hashes[6], h0123, h456] merkle.VerifyConsistency asks for, which make it panic (\"internal error: left over path elements\", verify.go:86), counted as a refusal", 7, 6, R[7], R[6], []crypto.Hash{h45, h[6], h0123, h456})
+	add("size1 > size2: 4 to 3 with the size 4 root as both roots and the empty path, accepted by sigsum, which does not check that size1 <= size2", 4, 3, R[4], R[4], []crypto.Hash{})
+	add("size1 > size2: 6 to 5 with the size 6 root as both roots and the path [h45, h0123], the size 6 tree's own two subtrees, accepted by sigsum", 6, 5, R[6], R[6], []crypto.Hash{h45, h0123})
+	{
+		// 1 to 0: newSize - 1 wraps to 2^64 - 1, and the loop takes 64 right
+		// siblings. The new root is where they lead.
+		path := make([]crypto.Hash, 64)
+		sr := R[1]
+		for i := range path {
+			path[i] = h[i%7]
+			sr = node(sr, path[i])
+		}
+		add("size1 > size2: 1 to 0 with the size 1 root (hashes[0]) and 64 nodes, hashes[0..6] over and over, and as the new root the hash they lead to from hashes[0] as right siblings; accepted by sigsum, in which newSize - 1 wraps to 2^64 - 1", 1, 0, R[1], sr, path)
+	}
+	add("size 0 to size 7 with the size 3 root as the old root and the empty path", 0, 7, R[3], R[7], []crypto.Hash{})
+	add("size 0 to size 7 with the empty root and the path [h456]", 0, 7, R[0], R[7], []crypto.Hash{h456})
+	add("size 0 to size 0 with the empty root as both roots and the empty path, accepted by sigsum", 0, 0, R[0], R[0], []crypto.Hash{})
+	add("size 0 to size 0 with the size 7 root as both roots and the empty path, accepted by sigsum", 0, 0, R[7], R[7], []crypto.Hash{})
+	add("equal sizes 7 and 7 with the size 7 root and the path [h456]", 7, 7, R[7], R[7], []crypto.Hash{h456})
+	add("equal sizes 7 and 7 with the size 7 and size 6 roots and the empty path", 7, 7, R[7], R[6], []crypto.Hash{})
+	return out
 }
 
 // probes builds generated structural probes from published values. Upstream
@@ -785,159 +1000,6 @@ func probes(rps []realProof, leaves []crypto.Hash, h01, h0123 crypto.Hash, wants
 	return out
 }
 
-// ---------------------------------------------------------------------------
-// Output
-
-func marshal(f *Fixture) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(f); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-const usage = `usage: go run . -fixtures <path> [-write] [-ours <path>]
-  -fixtures <path>  the sigsum-go fixture file, vectors/interop/sigsum-go.json (required)
-  -write            regenerate the fixture file from the upstream literals and sigsum-go, then check it
-  -ours <path>      also check the library's own known answers, vectors/merkle.json, with sigsum-go
-It prints "OK fixtures sigsum.org/sigsum-go@v0.14.1: <counts>" and, with -ours,
-"OK ours sigsum.org/sigsum-go@v0.14.1: <counts>", or one FAIL line per problem,
-and exits 1 on any failure.
-`
-
-// maxFailLines caps the FAIL lines printed per phase; one more line counts
-// the rest.
-const maxFailLines = 50
-
-// oneLine folds a message onto a single line, so that every problem is
-// exactly one output line.
-func oneLine(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	parts := strings.Split(s, "\n")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
-	}
-	return strings.Join(parts, "; ")
-}
-
-// report prints a phase's result: its OK line, or one FAIL line per problem.
-// It returns the phase's exit status.
-func report(out io.Writer, phase, summary string, fails []string) int {
-	if len(fails) == 0 {
-		fmt.Fprintf(out, "OK %s %s@%s: %s\n", phase, implementation, version, oneLine(summary))
-		return 0
-	}
-	for i, s := range fails {
-		if i == maxFailLines {
-			fmt.Fprintf(out, "FAIL %s %d more problems not shown\n", phase, len(fails)-maxFailLines)
-			break
-		}
-		fmt.Fprintf(out, "FAIL %s %s\n", phase, oneLine(s))
-	}
-	return 1
-}
-
-// guarded runs one phase. A panic in it becomes one failure of that phase.
-func guarded(phase func() (string, []string)) (summary string, fails []string) {
-	defer func() {
-		if r := recover(); r != nil {
-			summary = ""
-			fails = append(fails, fmt.Sprintf("internal error: %v", r))
-		}
-	}()
-	return phase()
-}
-
-type options struct {
-	fixtures, ours string
-	oursSet, write bool
-}
-
-// parseFlags reads the command line. flag.ErrHelp means -h or -help.
-func parseFlags(args []string) (options, error) {
-	var o options
-	fs := flag.NewFlagSet("sigsum-go", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.StringVar(&o.fixtures, "fixtures", "", "")
-	fs.BoolVar(&o.write, "write", false, "")
-	fs.StringVar(&o.ours, "ours", "", "")
-	if err := fs.Parse(args); err != nil {
-		return o, err
-	}
-	if fs.NArg() > 0 {
-		return o, fmt.Errorf("unexpected argument %q; the program takes flags only", fs.Arg(0))
-	}
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	o.oursSet = set["ours"]
-	switch {
-	case !set["fixtures"]:
-		return o, errors.New("-fixtures <path> is required")
-	case o.fixtures == "":
-		return o, errors.New("-fixtures needs a non-empty path")
-	case strings.HasPrefix(o.fixtures, "-"):
-		return o, fmt.Errorf("-fixtures needs a path, not the flag-like %q", o.fixtures)
-	case o.oursSet && o.ours == "":
-		return o, errors.New("-ours needs a non-empty path")
-	case o.oursSet && strings.HasPrefix(o.ours, "-"):
-		return o, fmt.Errorf("-ours needs a path, not the flag-like %q", o.ours)
-	}
-	return o, nil
-}
-
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
-}
-
-// run is the whole program. It never panics and never exits 2: a bad flag,
-// a stray argument, an unreadable or malformed file and any internal error
-// all become FAIL lines and exit status 1. Only -h and -help write to
-// stderr, and they exit 0.
-func run(args []string, out, errOut io.Writer) (code int) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintf(out, "FAIL fixtures internal error: %s\n", oneLine(fmt.Sprint(r)))
-			code = 1
-		}
-	}()
-
-	o, err := parseFlags(args)
-	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprint(errOut, usage)
-		return 0
-	}
-	if err != nil {
-		fmt.Fprintf(out, "FAIL usage: %s\n", oneLine(err.Error()))
-		return 1
-	}
-
-	summary, fails := guarded(func() (string, []string) {
-		if o.write {
-			f, err := build()
-			if err != nil {
-				return "", []string{fmt.Sprintf("build: %v", err)}
-			}
-			b, err := marshal(f)
-			if err != nil {
-				return "", []string{fmt.Sprintf("marshal: %v", err)}
-			}
-			if err := os.WriteFile(o.fixtures, b, 0o644); err != nil {
-				return "", []string{fmt.Sprintf("write: %v", err)}
-			}
-		}
-		return check(o.fixtures)
-	})
-	code = report(out, "fixtures", summary, fails)
-	if o.oursSet {
-		summary, fails := guarded(func() (string, []string) {
-			return checkOurs(o.ours)
-		})
-		code |= report(out, "ours", summary, fails)
-	}
-	return code
+	ours.Main(ours.Program{Name: "sigsum-go", ID: implementation + "@" + version, Fixtures: checkFixtures, Ours: checkOurs})
 }

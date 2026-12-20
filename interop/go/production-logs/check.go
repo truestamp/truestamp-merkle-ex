@@ -64,7 +64,7 @@ func (c *checker) checkFixture(f *Fixture) {
 	if f.EmptyRoot == nil {
 		c.fail("empty_root is null")
 	} else if r := c.h32("empty_root", *f.EmptyRoot); r != nil {
-		if !bytes.Equal(r, h.EmptyRoot()) || !bytes.Equal(r, refEmpty()) {
+		if !bytes.Equal(r, h.EmptyRoot()) || !bytes.Equal(r, ref.Empty()) {
 			c.fail("empty_root %s is not SHA-256 of the empty string", *f.EmptyRoot)
 		}
 	}
@@ -87,7 +87,7 @@ func (c *checker) checkFixture(f *Fixture) {
 				continue
 			}
 			in := c.data(hc.Name, *hc.InputHex)
-			if !bytes.Equal(h.HashLeaf(in), want) || !bytes.Equal(refLeaf(in), want) {
+			if !bytes.Equal(h.HashLeaf(in), want) || !bytes.Equal(ref.Leaf(in), want) {
 				c.fail("%s: leaf hash mismatch", hc.Name)
 			}
 		case "node":
@@ -96,7 +96,7 @@ func (c *checker) checkFixture(f *Fixture) {
 				continue
 			}
 			l, r := c.h32(hc.Name, *hc.Left), c.h32(hc.Name, *hc.Right)
-			if !bytes.Equal(h.HashChildren(l, r), want) || !bytes.Equal(refNode(l, r), want) {
+			if !bytes.Equal(h.HashChildren(l, r), want) || !bytes.Equal(ref.Node(l, r), want) {
 				c.fail("%s: node hash mismatch", hc.Name)
 			}
 		default:
@@ -132,7 +132,7 @@ func (c *checker) checkFixture(f *Fixture) {
 			}
 			for i, s := range t.LeafData {
 				d := c.data(t.Name, s)
-				if !bytes.Equal(h.HashLeaf(d), lh[i]) || !bytes.Equal(refLeaf(d), lh[i]) {
+				if !bytes.Equal(h.HashLeaf(d), lh[i]) || !bytes.Equal(ref.Leaf(d), lh[i]) {
 					c.fail("%s: leaf %d data does not hash to its leaf hash", t.Name, i)
 				}
 			}
@@ -143,13 +143,13 @@ func (c *checker) checkFixture(f *Fixture) {
 		}
 		c.treeLeaves += len(lh)
 		root := c.h32(t.Name, t.Root)
-		if !bytes.Equal(tdmRoot(lh), root) || !bytes.Equal(refMTH(lh), root) {
+		if !bytes.Equal(tdmRoot(lh), root) || !bytes.Equal(ref.MTH(lh), root) {
 			c.fail("%s: root mismatch", t.Name)
 			continue
 		}
 		// every leaf of every tree must prove against the root with transparency-dev/merkle
 		for m := range lh {
-			p := refPath(uint64(m), lh)
+			p := ref.Path(uint64(m), lh)
 			if err := proof.VerifyInclusion(h, uint64(m), t.TreeSize, lh[m], p, root); err != nil {
 				c.fail("%s: leaf %d does not prove against the root: %v", t.Name, m, err)
 			}
@@ -166,7 +166,7 @@ func (c *checker) checkFixture(f *Fixture) {
 			path = append(path, c.h32(inc.Name, p))
 		}
 		tdm := proof.VerifyInclusion(h, inc.LeafIndex, inc.TreeSize, leaf, path, root) == nil
-		rfc := refVerify(leaf, inc.LeafIndex, inc.TreeSize, path, root)
+		rfc := ref.VerifyInclusion(leaf, inc.LeafIndex, inc.TreeSize, path, root)
 		if tdm != inc.Valid {
 			c.fail("%s: valid=%v but transparency-dev/merkle says %v", inc.Name, inc.Valid, tdm)
 		}

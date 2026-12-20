@@ -6,6 +6,7 @@ require (
 	github.com/cometbft/cometbft v1.0.1
 	github.com/cometbft/cometbft/api v1.0.0
 	github.com/cosmos/gogoproto v1.7.0
+	github.com/truestamp/truestamp-merkle-ex/interop/go/ours v0.0.0
 )
 
 require (
@@ -67,3 +68,5 @@ require (
 	google.golang.org/protobuf v1.36.4 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/truestamp/truestamp-merkle-ex/interop/go/ours => ../ours

@@ -28,6 +28,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	//lint:ignore SA1019 the copied upstream lines call ioutil.ReadFile
 	"io/ioutil"
 
 	ct "github.com/google/certificate-transparency-go"

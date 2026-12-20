@@ -3,15 +3,17 @@
 
 defmodule Truestamp.Merkle.InteropTest do
   # Other implementations' published known answers, one file per implementation in
-  # vectors/interop/. Most use leaf data other than a 32-byte digest, which the public
-  # API does not take, so the checks run at the leaf-hash level through the same
-  # internal functions the public API uses. vectors/interop/README.md names every
-  # source, and each file's Go program in interop/go/ regenerates and checks it against
-  # its implementation (the :go_interop tests below run those).
+  # vectors/interop/, checked through the public API: trees from their leaf data or leaf
+  # hashes, inclusion and consistency verdicts from leaf hashes, and the library's own
+  # proofs where the file holds the tree. vectors/interop/README.md names every source,
+  # and each file's Go program in interop/go/ regenerates and checks it against its
+  # implementation (the :go_interop tests below run those).
   use ExUnit.Case, async: true
 
+  import Truestamp.Merkle.TestHelpers
+
   alias Truestamp.Merkle
-  alias Truestamp.Merkle.{Hash, Paths, Tree}
+  alias Truestamp.Merkle.RFC9162
 
   @root Path.expand("../../..", __DIR__)
   @files @root |> Path.join("vectors/interop/*.json") |> Path.wildcard() |> Enum.sort()
@@ -19,44 +21,36 @@ defmodule Truestamp.Merkle.InteropTest do
            |> Path.join("interop/go/*/go.mod")
            |> Path.wildcard()
            |> Enum.map(&Path.dirname/1)
+           |> Enum.reject(&(Path.basename(&1) == "ours"))
            |> Enum.sort()
-
-  # The files holding a tree over 32-byte leaf data, which also go through the public
-  # API. Read at compile time, so the test exists only where it has trees to check.
-  @digest_tree_files Enum.filter(@files, fn file ->
-                       file
-                       |> File.read!()
-                       |> JSON.decode!()
-                       |> Map.fetch!("trees")
-                       |> Enum.any?(fn tree ->
-                         match?(%{"leaf_data" => [_ | _]}, tree) and
-                           Enum.all?(tree["leaf_data"], &match?(<<_::binary-size(64)>>, &1))
-                       end)
-                     end)
 
   # One file and one Go program per implementation, and no fewer than these.
   @implementations ~w(certificate-transparency-go codenotary-merkletree cometbft-crypto-merkle
-                      production-logs sigsum-go transparency-dev-merkle x-mod-sumdb-tlog)
+                      production-logs sigsum-go tessera transparency-dev-merkle x-mod-sumdb-tlog)
+
+  # The implementations whose files must hold consistency proofs.
+  @consistency ~w(sigsum-go tessera transparency-dev-merkle x-mod-sumdb-tlog)
 
   # Decoded when a test runs, not at compile time: the files are too large to embed.
   defp load(file), do: file |> File.read!() |> JSON.decode!()
 
-  defp unhex(text) when is_binary(text) do
-    case Base.decode16(text, case: :lower) do
-      {:ok, bytes} -> bytes
-      :error -> :not_hex
-    end
-  end
+  # A hash from a file is the bytes its lowercase hex spells, of whatever length, or the
+  # value itself where it is not hex, which the library must refuse rather than raise on.
+  defp hashes(list) when is_list(list), do: Enum.map(list, &bytes/1)
+  defp hashes(other), do: other
 
-  defp unhex(_other), do: :not_hex
+  # A tree's leaf hashes: listed, or those of the leaf data its file's rule gives.
+  defp leaf_hashes(%{"leaf_hashes" => hashes}) when is_list(hashes), do: hashes(hashes)
 
-  # A tree's leaf hashes: listed, or computed from the rule its file gives.
-  defp leaf_hashes(%{"leaf_hashes" => hashes}) when is_list(hashes),
-    do: Enum.map(hashes, &unhex/1)
+  defp leaf_hashes(%{"leaf_data_rule" => _rule} = tree),
+    do: Enum.map(leaf_data(tree), &Merkle.leaf_hash/1)
 
-  defp leaf_hashes(%{"leaf_data_rule" => %{"encoding" => encoding, "first" => first}} = tree) do
-    for i <- first..(first + tree["tree_size"] - 1)//1, do: Hash.leaf(encode(encoding, i))
-  end
+  defp leaf_data(%{"leaf_data" => [_ | _] = data}), do: hashes(data)
+
+  defp leaf_data(%{"leaf_data_rule" => %{"encoding" => encoding, "first" => first}} = tree),
+    do: for(i <- first..(first + tree["tree_size"] - 1)//1, do: encode(encoding, i))
+
+  defp leaf_data(_tree), do: nil
 
   defp encode("u16le", i), do: <<i::little-16>>
   defp encode("u64be", i), do: <<i::big-64>>
@@ -65,51 +59,93 @@ defmodule Truestamp.Merkle.InteropTest do
 
   # The RFC 9162 answer: rfc9162_valid where the file settles one (the implementation or
   # its upstream test disagreed with the RFC or with each other), else the verdict.
-  defp expected(inclusion), do: Map.get(inclusion, "rfc9162_valid", inclusion["valid"])
+  defp expected(c), do: Map.get(c, "rfc9162_valid", c["valid"])
 
-  # What the library says, at the leaf-hash level. It must answer, never raise, for
-  # anything a file holds, including negative indexes, empty hashes and size 0.
-  defp library_accepts?(inclusion) do
+  # What the library says from a leaf hash, at the sizes the case gives, against the tree
+  # heads the case states. The proof is a stranger's: the library must answer, never
+  # raise, for any proof a file holds, with negative indexes, hashes that are not 32 bytes
+  # or size 0. The heads stand for the caller's, so each is an integer and the bytes its
+  # hex spells, of whatever length: a root of another length is refused, not raised on.
+  defp inclusion_verdict(c) do
     proof = %{
-      leaf_index: inclusion["leaf_index"],
-      tree_size: inclusion["tree_size"],
-      path: inclusion["path"]
+      leaf_index: c["leaf_index"],
+      tree_size: c["tree_size"],
+      inclusion_path: hashes(c["path"])
     }
 
-    case unhex(inclusion["leaf_hash"]) do
-      <<_::binary-size(32)>> = leaf ->
-        case Paths.walk_leaf_hash(leaf, proof, Paths.max_steps()) do
-          {:ok, root} -> Hash.to_hex(root) == inclusion["root"]
-          {:error, _reason} -> false
-        end
-
-      _not_a_leaf_hash ->
-        false
-    end
+    Merkle.verify_inclusion(
+      {:leaf_hash, bytes(c["leaf_hash"])},
+      proof,
+      {c["tree_size"], bytes(c["root"])}
+    )
   end
 
-  test "there are fixture files, each with trees and inclusion cases" do
+  defp consistency_verdict(c) do
+    proof = %{
+      tree_size_1: c["tree_size_1"],
+      tree_size_2: c["tree_size_2"],
+      consistency_path: hashes(c["path"])
+    }
+
+    Merkle.verify_consistency(
+      {c["tree_size_1"], bytes(c["root_1"])},
+      proof,
+      {c["tree_size_2"], bytes(c["root_2"])}
+    )
+  end
+
+  test "there is one file and one Go program per implementation, each with cases of both verdicts" do
     assert Enum.map(@files, &Path.basename(&1, ".json")) == @implementations
     assert Enum.map(@go_dirs, &Path.basename/1) == @implementations
 
     for file <- @files do
       fixture = load(file)
-      name = Path.basename(file)
+      name = Path.basename(file, ".json")
       assert [_ | _] = fixture["trees"], name
       assert [_ | _] = fixture["inclusion"], name
-      assert [_ | _] = fixture["hash_checks"], name
       assert Enum.any?(fixture["inclusion"], &expected/1), name
       assert Enum.any?(fixture["inclusion"], &(not expected(&1))), name
-    end
 
-    # So the public-API test below exists: cometbft's file holds trees of 32-byte data.
-    assert "cometbft-crypto-merkle.json" in Enum.map(@digest_tree_files, &Path.basename/1)
+      if name in @consistency do
+        assert [_ | _] = fixture["consistency"], name
+        assert Enum.any?(fixture["consistency"], &expected/1), name
+        assert Enum.any?(fixture["consistency"], &(not expected(&1))), name
+      end
+    end
   end
 
-  defp digest_leaves?(%{"leaf_data" => [_ | _] = data}),
-    do: Enum.all?(data, &match?(<<_::binary-size(64)>>, &1))
+  test "vectors/interop/README.md's counts are the files'" do
+    readme = File.read!(Path.join(@root, "vectors/interop/README.md"))
 
-  defp digest_leaves?(_tree), do: false
+    counts =
+      for file <- @files do
+        fixture = load(file)
+
+        {Path.basename(file),
+         Enum.map(~w(trees inclusion consistency), &length(fixture[&1] || []))}
+      end
+
+    for {file, [trees, inclusion, consistency]} <- counts do
+      [row] = Regex.run(~r/^\| `#{Regex.escape(file)}` \|.*$/m, readme)
+      cells = row |> String.split(" | ") |> Enum.slice(4, 3)
+
+      shown =
+        Enum.map(
+          cells,
+          &if(&1 == "none", do: 0, else: &1 |> String.replace(",", "") |> String.to_integer())
+        )
+
+      assert shown == [trees, inclusion, consistency], file
+    end
+
+    [trees, inclusion, consistency] =
+      counts |> Enum.map(&elem(&1, 1)) |> Enum.zip_with(&Enum.sum/1) |> Enum.map(&delimit/1)
+
+    assert readme =~
+             "That is #{trees} trees, #{inclusion} inclusion cases and #{consistency} consistency cases."
+  end
+
+  defp delimit(n), do: n |> Integer.to_string() |> String.replace(~r/\B(?=(\d{3})+$)/, ",")
 
   for file <- @files do
     @fixture_file file
@@ -118,83 +154,86 @@ defmodule Truestamp.Merkle.InteropTest do
       test "the empty root and every node and leaf hash check" do
         fixture = load(@fixture_file)
 
-        if fixture["empty_root"],
-          do: assert(Hash.to_hex(Hash.empty_root()) == fixture["empty_root"])
+        # Every file has both sections, so neither can go missing unnoticed.
+        assert hex(Merkle.empty_root()) == fixture["empty_root"]
+        assert [_ | _] = checks = fixture["hash_checks"]
 
-        for check <- fixture["hash_checks"] do
+        for check <- checks do
           case check do
+            # node_hash/2 takes only 32-byte hashes, where Go's HashChildren hashes any
+            # bytes: the published "N123"/"N456" checks have 4-byte children, so for those
+            # the library must refuse, and the file must still follow the RFC's rule.
             %{"kind" => "node", "left" => left, "right" => right, "hash" => hash} ->
-              assert Hash.to_hex(Hash.node(unhex(left), unhex(right))) == hash, check["name"]
+              {left, right} = {bytes(left), bytes(right)}
 
-            # Leaf data of any length: the public API takes 32-byte digests only, but the
-            # leaf hash is the same function of the bytes.
+              if byte_size(left) == 32 and byte_size(right) == 32 do
+                assert hex(Merkle.node_hash(left, right)) == hash, check["name"]
+              else
+                assert_raise FunctionClauseError, fn -> Merkle.node_hash(left, right) end
+                assert hex(RFC9162.node_hash(left, right)) == hash, check["name"]
+              end
+
             %{"kind" => "leaf", "input_hex" => input, "hash" => hash} ->
-              assert Hash.to_hex(Hash.leaf(unhex(input))) == hash, check["name"]
+              assert hex(Merkle.leaf_hash(bytes(input))) == hash, check["name"]
           end
         end
       end
 
-      test "every tree's root, from its leaf hashes" do
+      test "every tree's root, from its leaf hashes and from its leaf data" do
         for tree <- load(@fixture_file)["trees"] do
           leaves = leaf_hashes(tree)
           assert length(leaves) == tree["tree_size"], tree["name"]
+          assert hex(root_of(Merkle.from_leaf_hashes(leaves))) == tree["root"], tree["name"]
 
-          # Listed leaf hashes are the leaf data's, hashed by the library.
-          with [_ | _] = data <- tree["leaf_data"], [_ | _] = hashes <- tree["leaf_hashes"] do
-            assert Enum.map(data, &Hash.to_hex(Hash.leaf(unhex(&1)))) == hashes, tree["name"]
+          if data = leaf_data(tree) do
+            assert Enum.map(data, &Merkle.leaf_hash/1) == leaves, tree["name"]
+            assert hex(root_of(Merkle.new(data))) == tree["root"], tree["name"]
           end
-
-          root = leaves |> Tree.levels() |> List.last() |> elem(0)
-          assert Hash.to_hex(root) == tree["root"], tree["name"]
         end
       end
 
       test "every inclusion verdict" do
-        for inclusion <- load(@fixture_file)["inclusion"] do
-          assert library_accepts?(inclusion) == expected(inclusion),
-                 "#{inclusion["name"]}: expected #{expected(inclusion)}"
+        for c <- load(@fixture_file)["inclusion"] do
+          assert inclusion_verdict(c) == expected(c), "#{c["name"]}: expected #{expected(c)}"
         end
       end
 
-      test "the library's own path for every accepted proof whose tree is in the file" do
+      test "every consistency verdict" do
+        for c <- load(@fixture_file)["consistency"] || [] do
+          assert consistency_verdict(c) == expected(c), "#{c["name"]}: expected #{expected(c)}"
+        end
+      end
+
+      test "the library's own proofs, and what they read, wherever the file holds the tree" do
         fixture = load(@fixture_file)
 
-        levels =
+        trees =
           Map.new(fixture["trees"], fn tree ->
-            {{tree["root"], tree["tree_size"]}, Tree.levels(leaf_hashes(tree))}
+            {{tree["root"], tree["tree_size"]}, Merkle.from_leaf_hashes(leaf_hashes(tree))}
           end)
 
-        for inclusion <- fixture["inclusion"],
-            expected(inclusion),
-            tree_levels = levels[{inclusion["root"], inclusion["tree_size"]}] do
-          assert Paths.audit_path(tree_levels, inclusion["leaf_index"]) == inclusion["path"],
-                 inclusion["name"]
+        for c <- fixture["inclusion"], expected(c), tree = trees[{c["root"], c["tree_size"]}] do
+          assert {:ok, proof} = Merkle.inclusion_proof(tree, c["leaf_index"])
+          assert Enum.map(proof.inclusion_path, &hex/1) == c["path"], c["name"]
         end
-      end
 
-      if file in @digest_tree_files do
-        test "trees over 32-byte leaf data, through the public API" do
-          for %{"leaf_data" => data} = tree <- load(@fixture_file)["trees"],
-              digest_leaves?(tree) do
-            # Keys that sort in list order keep the file's leaf order.
-            entries =
-              data
-              |> Enum.with_index()
-              |> Enum.map(fn {digest, i} ->
-                %{
-                  "key" => "k" <> String.pad_leading(Integer.to_string(i), 9, "0"),
-                  "hash" => digest
-                }
-              end)
+        for c <- fixture["consistency"] || [],
+            expected(c),
+            tree = trees[{c["root_2"], c["tree_size_2"]}] do
+          assert {:ok, proof} = Merkle.consistency_proof(tree, c["tree_size_1"], c["tree_size_2"])
+          assert Enum.map(proof.consistency_path, &hex/1) == c["path"], c["name"]
+        end
 
-            merkle = Merkle.new(entries)
-            root = Merkle.root(merkle)
-            assert root == tree["root"], tree["name"]
+        for c <- fixture["inclusion"], ids = c["subtrees"] do
+          assert Merkle.inclusion_subtrees(c["leaf_index"], c["tree_size"]) ==
+                   {:ok, subtrees(ids)},
+                 c["name"]
+        end
 
-            for %{"key" => key, "hash" => digest} <- entries do
-              assert Merkle.verify(digest, Merkle.proof(merkle, key), root), tree["name"]
-            end
-          end
+        for c <- fixture["consistency"] || [], ids = c["subtrees"] do
+          assert Merkle.consistency_subtrees(c["tree_size_1"], c["tree_size_2"]) ==
+                   {:ok, subtrees(ids)},
+                 c["name"]
         end
       end
     end
@@ -204,7 +243,7 @@ defmodule Truestamp.Merkle.InteropTest do
     # Excluded unless asked for (`mix test --include go_interop`): they need go on the
     # PATH, and network the first time to fetch each implementation. Each program
     # rebuilds its file from its implementation's own code and fails if the committed
-    # file differs, and checks vectors/merkle.json with its implementation's verifier.
+    # file differs, and checks vectors/merkle.json with its implementation.
     @describetag :go_interop
     # A cold build of a program and its implementation can take minutes on a CI runner.
     @describetag timeout: 600_000

@@ -9,9 +9,11 @@
 version: "3"
 
 vars:
-  # The Go programs behind vectors/interop/*.json, one directory each.
+  # The Go programs behind vectors/interop/*.json, one directory each. interop/go/ours is
+  # the package they share (command line, fixture reading, the RFC 9162 reference and the
+  # -ours checker), not a program.
   GO_INTEROP_DIRS:
-    sh: ls -d interop/go/*/
+    sh: ls -d interop/go/*/ | grep -v "/ours/$"
 
 tasks:
   default:
@@ -54,10 +56,9 @@ tasks:
 
   compile:
     desc: Compile, with warnings as errors (in :test, so test/support is covered)
-    env:
-      MIX_ENV: test
     cmds:
-      - mix compile --warnings-as-errors
+      # MIX_ENV in the command, not in env:, which an exported MIX_ENV (as in CI) overrides.
+      - MIX_ENV=test mix compile --warnings-as-errors
 
   format:
     desc: Format the Elixir sources
@@ -76,13 +77,11 @@ tasks:
 
   dialyzer:
     desc: Run dialyzer (its PLTs live under _build/plts)
-    env:
-      MIX_ENV: test
     cmds:
-      - mix dialyzer
+      - MIX_ENV=test mix dialyzer
 
   test:
-    desc: Run the test suite (no Go needed; reads the committed interop files)
+    desc: "Run the test suite, or the files given (task test -- test/truestamp/merkle/codec_test.exs); needs no Go"
     cmds:
       - mix test --warnings-as-errors {{.CLI_ARGS}}
 
@@ -91,6 +90,18 @@ tasks:
     aliases: [test-interop]
     cmds:
       - mix test --warnings-as-errors --include go_interop {{.CLI_ARGS}}
+
+  cover:
+    desc: Run the whole suite with coverage, failing below 100% of the lines in lib/ and test/support (report in cover/)
+    cmds:
+      - mix test --warnings-as-errors --cover
+
+  fuzz:
+    desc: "Run the properties again and again, each time on a fresh seed (task fuzz RUNS=100); a failure prints its seed"
+    vars:
+      RUNS: '{{.RUNS | default "20"}}'
+    cmds:
+      - for i in $(seq {{.RUNS}}); do mix test --warnings-as-errors --only property || exit 1; done
 
   # ===========================================================================
   # Known answers
@@ -119,14 +130,17 @@ tasks:
 
   bench:
     desc: "Measure build, proof and verify times (task bench SIZES=1000,10000; task bench -- --markdown for the README table)"
-    env:
-      MIX_ENV: prod
     cmds:
       # SIZES reaches the script only when given, so the script keeps its defaults.
-      - "{{if .SIZES}}SIZES={{.SIZES}} {{end}}mix run bench/performance.exs {{.CLI_ARGS}}"
+      - "{{if .SIZES}}SIZES={{.SIZES}} {{end}}MIX_ENV=prod mix run bench/performance.exs {{.CLI_ARGS}}"
+
+  docs-check:
+    desc: "Build the HexDocs pages and fail on any warning, such as a reference to a function that does not exist"
+    cmds:
+      - MIX_ENV=dev mix docs --warnings-as-errors
 
   example:
-    desc: "Run examples/usage.exs: build a tree, prove an entry, verify it, store it"
+    desc: "Run examples/usage.exs: build a tree, prove a leaf and an extension, verify them, store them"
     aliases: [demo]
     cmds:
       - mix run examples/usage.exs
@@ -136,23 +150,30 @@ tasks:
   # ===========================================================================
 
   precommit:
-    desc: "Format, then every gate CI runs: compile, credo, dialyzer, vectors, unused deps, tests with the Go programs"
+    desc: "Format, then every gate CI runs: compile, credo, dialyzer, vectors, unused deps, the docs, the example, tests with full coverage and the Go programs"
     cmds:
       - task: format
       - task: gates
 
   ci:
-    desc: The CI gate. Like precommit, but checks formatting instead of changing files.
+    desc: "The CI gate. Like precommit, but checks formatting instead of changing files (task ci INTEROP=false leaves out the Go programs)"
     cmds:
       - task: format-check
       - task: gates
 
   gates:
     internal: true
+    vars:
+      # The Go programs check other implementations, not this Elixir or OTP: CI runs them
+      # on one leg.
+      INTEROP: '{{.INTEROP | default "true"}}'
     cmds:
       - task: compile
       - task: credo
       - task: dialyzer
       - task: vectors-check
       - mix deps.unlock --check-unused
-      - task: test-go
+      - task: docs-check
+      - task: example
+      # The whole suite at 100% coverage, with the Go programs unless INTEROP=false.
+      - mix test --warnings-as-errors --cover {{if ne .INTEROP "false"}}--include go_interop{{end}}

@@ -9,32 +9,13 @@
 
 // Command codenotary-merkletree regenerates and checks the interop fixture for
 // github.com/codenotary/merkletree v0.1.2 (Apache-2.0), an RFC 6962 / RFC 9162
-// section 2.1 Merkle tree in Go by vChain, Inc. (Codenotary). In the
-// truestamp_merkle repository it lives at interop/go/codenotary-merkletree/
-// and its fixture at vectors/interop/codenotary-merkletree.json.
-//
-//	go run . -fixtures <path>          check the file: one "OK fixtures ..."
-//	                                   line, or "FAIL fixtures ..." lines and
-//	                                   exit status 1
-//	go run . -fixtures <path> -write   regenerate the file from the vendored
-//	                                   upstream literals and the module, then
-//	                                   check it
-//	go run . -fixtures <path> -ours <merkle.json>
-//	                                   also check truestamp_merkle's own
-//	                                   vectors with the module's functions
-//	                                   (ours.go): an "OK ours ..." line, or
-//	                                   "FAIL ours ..." lines
-//
-// From the program directory, the fixture is regenerated with
-//
-//	go run . -fixtures ../../../vectors/interop/codenotary-merkletree.json -write
-//
-// -fixtures is required. Apart from the -fixtures and -ours paths the program
-// reads nothing outside its own module directory: the upstream literals and
-// test code it needs are vendored under testdata/ and embedded. A bad command
-// line prints one "FAIL usage: ..." line; every other failure, including a
-// malformed file, prints "FAIL fixtures ..." or "FAIL ours ..." lines. Either
-// way the exit status is 1. -h prints the usage to stderr and exits 0.
+// section 2.1 Merkle tree in Go by vChain, Inc. (Codenotary), and with -ours
+// checks truestamp_merkle's own vectors with the module's functions (ours.go).
+// In the truestamp_merkle repository it lives at interop/go/codenotary-merkletree/
+// and its fixture at vectors/interop/codenotary-merkletree.json. Its command line
+// and result lines are ours.Main's. Apart from the -fixtures and -ours paths it
+// reads nothing outside its own module directory: the upstream literals and test
+// code it needs are vendored under testdata/ and embedded.
 //
 // Where the values come from:
 //   - Published values are the literals of data_test.go (testRoots, testPaths),
@@ -55,17 +36,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	cn "github.com/codenotary/merkletree"
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
 const (
@@ -148,15 +127,6 @@ func hexPath(p [][sha256.Size]byte) []string {
 	return out
 }
 
-func slices(p [][sha256.Size]byte) [][]byte {
-	out := make([][]byte, len(p))
-	for i := range p {
-		b := p[i]
-		out[i] = b[:]
-	}
-	return out
-}
-
 // decimalData is the leaf data rule of every upstream test over testRoots:
 // leaf i is []byte(strconv.FormatUint(i, 10)) (mth_test.go:33,
 // tree_test.go:51, 92, 132).
@@ -210,7 +180,7 @@ func refSplitK(n uint64) uint64 {
 	if n < 2 {
 		return 0
 	}
-	return refSplit(n)
+	return ours.Split(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +245,7 @@ func build() (*Fixture, *buildStats, error) {
 		if cn.MTH(D[:n]) != testRoots[j] || storeRootFromData(D[:n]) != testRoots[j] {
 			return nil, nil, fmt.Errorf("module does not reproduce testRoots[%d]", j)
 		}
-		if !bytes.Equal(refMTH(lhs[:n]), testRoots[j][:]) {
+		if !bytes.Equal(rfc.MTH(lhs[:n]), testRoots[j][:]) {
 			return nil, nil, fmt.Errorf("testRoots[%d] is not the RFC 9162 MTH", j)
 		}
 	}
@@ -286,7 +256,7 @@ func build() (*Fixture, *buildStats, error) {
 			if !reflect.DeepEqual(cn.MPath(uint64(i), D[:n]), testPaths[idx][i]) {
 				return nil, nil, fmt.Errorf("MPath does not reproduce testPaths[%d][%d]", idx, i)
 			}
-			if !reflect.DeepEqual(refPath(uint64(i), lhs[:n]), slices(testPaths[idx][i])) {
+			if !reflect.DeepEqual(rfc.Path(uint64(i), lhs[:n]), ours.Bytes(testPaths[idx][i])) {
 				return nil, nil, fmt.Errorf("testPaths[%d][%d] is not the RFC 9162 PATH", idx, i)
 			}
 		}
@@ -302,7 +272,7 @@ func build() (*Fixture, *buildStats, error) {
 	// empty_root: mth_test.go:31 asserts MTH([]) == sha256.Sum256(nil);
 	// tree_test.go:64 asserts the same for Root of an empty store.
 	e := cn.MTH(nil)
-	if e != cn.Root(cn.NewMemStore()) || !bytes.Equal(e[:], refMTH(nil)) {
+	if e != cn.Root(cn.NewMemStore()) || !bytes.Equal(e[:], rfc.MTH(nil)) {
 		return nil, nil, errors.New("empty root disagreement")
 	}
 	f.EmptyRoot = strp(hx32(e))
@@ -328,7 +298,7 @@ func build() (*Fixture, *buildStats, error) {
 		Hash:     hx32(cn.LeafHash(someValue)),
 	})
 	for n := uint64(2); n <= 65; n++ {
-		k := refSplit(n)
+		k := ours.Split(n)
 		left := testRoots[k-1]
 		right := cn.MTH(D[k:n])
 		if nodeHash(left, right) != testRoots[n-1] {
@@ -425,7 +395,7 @@ func build() (*Fixture, *buildStats, error) {
 		if v != c.Valid {
 			return fmt.Errorf("%s: module verdict %v, built as %v", c.Name, v, c.Valid)
 		}
-		ref := refVerify(leaf[:], c.LeafIndex, c.TreeSize, slices(path), root[:])
+		ref := rfc.VerifyInclusion(leaf[:], c.LeafIndex, c.TreeSize, ours.Bytes(path), root[:])
 		if ref != v {
 			c.RFC9162Valid = boolp(ref)
 			st.rfcOverrides++
@@ -550,7 +520,7 @@ func build() (*Fixture, *buildStats, error) {
 	exampleLines := map[uint64]string{0: "76-82", 3: "85-91", 4: "94-99", 6: "102-107"}
 	for _, i := range []uint64{0, 3, 4, 6} {
 		p := cn.InclusionProof(s7, 6, i)
-		if !eqPath(p, cn.MPath(i, D7)) {
+		if !slices.Equal(p, cn.MPath(i, D7)) {
 			return nil, nil, errors.New("make7leaves: InclusionProof differs from MPath")
 		}
 		var c *verifyCall
@@ -665,7 +635,7 @@ func build() (*Fixture, *buildStats, error) {
 	}
 	for at := uint64(0); at < 65; at++ {
 		for i := uint64(0); i <= at; i++ {
-			if !eqPath(cn.InclusionProof(s65, at, i), cn.MPath(i, D[:at+1])) {
+			if !slices.Equal(cn.InclusionProof(s65, at, i), cn.MPath(i, D[:at+1])) {
 				return nil, nil, fmt.Errorf("InclusionProof(s65, %d, %d) differs from MPath", at, i)
 			}
 			st.inclusionProofComparable++
@@ -676,20 +646,6 @@ func build() (*Fixture, *buildStats, error) {
 	f.Discrepancies = discrepancies(st)
 	f.Notes = notes(st)
 	return f, st, nil
-}
-
-// eqPath compares two paths element by element (the module returns a nil
-// Path from InclusionProof for a 1-leaf tree and an empty one from MPath).
-func eqPath(a, b [][sha256.Size]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func expectation(c *verifyCall) string {
@@ -725,21 +681,6 @@ func decPath(p []string) ([][sha256.Size]byte, error) {
 		out[i] = h
 	}
 	return out, nil
-}
-
-// ---------------------------------------------------------------------------
-// Encoding
-// ---------------------------------------------------------------------------
-
-func encode(f *Fixture) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(f); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
 
 const sizeBudget = 1_500_000
@@ -920,7 +861,7 @@ func evaluate(f *Fixture) (checkCounts, []string) {
 		if v != c.Valid {
 			bad("inclusion %q: merkletree.Path.VerifyInclusion returns %v, file says %v", c.Name, v, c.Valid)
 		}
-		ref := refVerify(leaf[:], c.LeafIndex, c.TreeSize, slices(path), root[:])
+		ref := rfc.VerifyInclusion(leaf[:], c.LeafIndex, c.TreeSize, ours.Bytes(path), root[:])
 		switch {
 		case ref == v && c.RFC9162Valid != nil:
 			bad("inclusion %q: rfc9162_valid present but the RFC 9162 answer equals the module's", c.Name)
@@ -949,274 +890,27 @@ func evaluate(f *Fixture) (checkCounts, []string) {
 	return cc, fails
 }
 
-func check(path string, want []byte, wantF *Fixture, st *buildStats) bool {
-	raw, err := os.ReadFile(path)
+func main() {
+	ours.Main(ours.Program{Name: "codenotary-merkletree", ID: modulePath + "@" + moduleVersion, Fixtures: checkFixtures, Ours: checkOurs})
+}
+
+// checkFixtures builds the fixture, writes it to path first with write, and checks
+// the file at path.
+func checkFixtures(path string, write bool) (string, []string) {
+	if err := ours.Linked(modulePath, moduleVersion); err != nil {
+		return "", []string{err.Error()}
+	}
+	built, st, err := build()
 	if err != nil {
-		failf("fixtures", "%s: %v", path, err)
-		return false
+		return "", []string{"build: " + err.Error()}
 	}
 	var f Fixture
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		failf("fixtures", "%s: %v", path, err)
-		return false
+	raw, problems := ours.ReadFixture(path, ours.Encode(built), write, sizeBudget, &f)
+	if raw == nil {
+		return "", problems
 	}
-	if dec.More() {
-		failf("fixtures", "%s: trailing data after the JSON object", path)
-		return false
-	}
-	ok := true
 	cc, fails := evaluate(&f)
-	for _, s := range fails {
-		failf("fixtures", "%s", s)
-		ok = false
-	}
-	if !bytes.Equal(raw, want) {
-		ok = false
-		failf("fixtures", "%s differs from the regenerated fixture (%d bytes, regenerated %d)", path, len(raw), len(want))
-		reportDiff(&f, wantF)
-	}
-	if len(raw) > sizeBudget {
-		ok = false
-		failf("fixtures", "%s is %d bytes, over the %d byte budget", path, len(raw), sizeBudget)
-	}
-	if !ok {
-		return false
-	}
-	fmt.Printf("OK fixtures %s@%s: empty_root 1, hash_checks %d, trees %d, inclusion %d (published %d, generated %d; valid %d, invalid %d; rfc9162_valid overrides %d: %d right-edge truncated + %d over-long), %d values re-derived with the module, %d recorded upstream VerifyInclusion calls all as asserted, %d InclusionProof/MPath pairs equal, 9 verbatim blocks, fixture byte-identical to regeneration (%d bytes)\n",
-		modulePath, moduleVersion, cc.hashChecks, cc.trees, cc.inclusion, cc.published, cc.generated, cc.valid, cc.invalid,
-		cc.overrides, st.truncAccepted, st.extended, cc.values, st.upstreamCallsRecorded, st.inclusionProofComparable, len(raw))
-	return true
-}
-
-// reportDiff prints one FAIL line for each part of the file that differs from
-// the regenerated fixture, at most 20.
-func reportDiff(got, want *Fixture) {
-	shown := 0
-	line := func(format string, a ...interface{}) {
-		if shown < 20 {
-			failf("fixtures", "differs from the regenerated fixture: "+format, a...)
-		}
-		shown++
-	}
-	if !reflect.DeepEqual(got.Sources, want.Sources) {
-		line("sources differ")
-	}
-	if !reflect.DeepEqual(got.EmptyRoot, want.EmptyRoot) {
-		line("empty_root differs")
-	}
-	if !reflect.DeepEqual(got.Deviations, want.Deviations) || !reflect.DeepEqual(got.Discrepancies, want.Discrepancies) || got.Notes != want.Notes {
-		line("deviations, discrepancies or notes differ")
-	}
-	if len(got.HashChecks) != len(want.HashChecks) {
-		line("hash_checks: %d entries, regenerated %d", len(got.HashChecks), len(want.HashChecks))
-	}
-	for i := 0; i < len(got.HashChecks) && i < len(want.HashChecks); i++ {
-		if !reflect.DeepEqual(got.HashChecks[i], want.HashChecks[i]) {
-			line("hash_checks[%d] %q differs", i, want.HashChecks[i].Name)
-		}
-	}
-	if len(got.Trees) != len(want.Trees) {
-		line("trees: %d entries, regenerated %d", len(got.Trees), len(want.Trees))
-	}
-	for i := 0; i < len(got.Trees) && i < len(want.Trees); i++ {
-		if !reflect.DeepEqual(got.Trees[i], want.Trees[i]) {
-			line("trees[%d] %q differs", i, want.Trees[i].Name)
-		}
-	}
-	if len(got.Inclusion) != len(want.Inclusion) {
-		line("inclusion: %d entries, regenerated %d", len(got.Inclusion), len(want.Inclusion))
-	}
-	for i := 0; i < len(got.Inclusion) && i < len(want.Inclusion); i++ {
-		if !reflect.DeepEqual(got.Inclusion[i], want.Inclusion[i]) {
-			line("inclusion[%d] %q differs", i, want.Inclusion[i].Name)
-		}
-	}
-	if shown == 0 {
-		line("formatting differs (the decoded content is equal)")
-	}
-	if shown > 20 {
-		failf("fixtures", "differs from the regenerated fixture in %d more places", shown-20)
-	}
-}
-
-func main() {
-	os.Exit(run(os.Args[1:]))
-}
-
-const usage = `usage: go run . -fixtures <path> [-write] [-ours <path>]
-
-  -fixtures <path>  fixture file to check, and to write with -write (required)
-  -write            regenerate the fixture file, then check it
-  -ours <path>      also check truestamp_merkle's vectors/merkle.json with
-                    the module's own functions
-
-In the truestamp_merkle repository, from interop/go/codenotary-merkletree/:
-
-  go run . -fixtures ../../../vectors/interop/codenotary-merkletree.json -write
-`
-
-var flatten = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
-
-// failf prints one FAIL line for a phase: "FAIL usage: ..." for the command
-// line, "FAIL fixtures ..." and "FAIL ours ..." for the two checks. Line
-// breaks inside the message become spaces, so a problem is always one line.
-func failf(phase, format string, a ...interface{}) {
-	msg := flatten.Replace(fmt.Sprintf(format, a...))
-	if phase == "usage" {
-		fmt.Println("FAIL usage: " + msg)
-		return
-	}
-	fmt.Println("FAIL " + phase + " " + msg)
-}
-
-// guard runs one phase and turns a panic in it into one FAIL line.
-func guard(phase string, fn func() bool) (ok bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			failf(phase, "internal error: %v", r)
-			ok = false
-		}
-	}()
-	return fn()
-}
-
-// pathFlag is a path flag that must be given once, with a non-empty value
-// that is not itself a flag.
-type pathFlag struct {
-	value string
-	set   bool
-}
-
-func (p *pathFlag) String() string {
-	if p == nil {
-		return ""
-	}
-	return p.value
-}
-
-func (p *pathFlag) Set(s string) error {
-	switch {
-	case p.set:
-		return errors.New("given more than once")
-	case s == "":
-		return errors.New("needs a non-empty path")
-	case strings.HasPrefix(s, "-"):
-		return errors.New("needs a path, not a flag (write ./-name for a file whose name starts with -)")
-	}
-	p.value, p.set = s, true
-	return nil
-}
-
-// onceBool is a boolean flag that may be given once.
-type onceBool struct {
-	value, set bool
-}
-
-func (b *onceBool) IsBoolFlag() bool { return true }
-
-func (b *onceBool) String() string {
-	if b == nil {
-		return "false"
-	}
-	return strconv.FormatBool(b.value)
-}
-
-func (b *onceBool) Set(s string) error {
-	if b.set {
-		return errors.New("given more than once")
-	}
-	v, err := strconv.ParseBool(s)
-	if err != nil {
-		return errors.New("not a boolean")
-	}
-	b.value, b.set = v, true
-	return nil
-}
-
-type options struct {
-	fixtures, ours pathFlag
-	write          onceBool
-}
-
-// parseArgs reads the command line. done is true when the program should
-// exit with status at once: 0 after -h, 1 after one "FAIL usage: ..." line.
-func parseArgs(args []string) (opts options, status int, done bool) {
-	fs := flag.NewFlagSet("codenotary-merkletree", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.Usage = func() {}
-	fs.Var(&opts.fixtures, "fixtures", "fixture file to check (and to write with -write); required")
-	fs.Var(&opts.write, "write", "regenerate the fixture file, then check it")
-	fs.Var(&opts.ours, "ours", "truestamp_merkle vectors/merkle.json to check with the module's functions")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(os.Stderr, usage)
-			return opts, 0, true
-		}
-		failf("usage", "%v", err)
-		return opts, 1, true
-	}
-	if fs.NArg() > 0 {
-		failf("usage", "unexpected argument %q (every input is a flag)", fs.Arg(0))
-		return opts, 1, true
-	}
-	if !opts.fixtures.set {
-		failf("usage", "-fixtures <path> is required")
-		return opts, 1, true
-	}
-	return opts, 0, false
-}
-
-// run parses the arguments, checks the fixture and, with -ours, the
-// library's vectors, and returns the exit status: 0 when everything holds,
-// 1 on any failure. It never returns 2 and never lets a panic escape.
-func run(args []string) int {
-	var opts options
-	status, done := 1, true
-	if !guard("usage", func() bool {
-		opts, status, done = parseArgs(args)
-		return true
-	}) {
-		return 1
-	}
-	if done {
-		return status
-	}
-	ok := guard("fixtures", func() bool { return checkFixture(opts.fixtures.value, opts.write.value) })
-	if opts.ours.set {
-		if !guard("ours", func() bool { return checkOurs(opts.ours.value) }) {
-			ok = false
-		}
-	}
-	if !ok {
-		return 1
-	}
-	return 0
-}
-
-// checkFixture builds the fixture, writes it first with -write, and checks
-// the file, printing one OK line or FAIL lines.
-func checkFixture(path string, write bool) bool {
-	f, st, err := build()
-	if err != nil {
-		failf("fixtures", "build: %v", err)
-		return false
-	}
-	want, err := encode(f)
-	if err != nil {
-		failf("fixtures", "encode: %v", err)
-		return false
-	}
-	if write {
-		if len(want) > sizeBudget {
-			failf("fixtures", "regenerated fixture is %d bytes, over the %d byte budget", len(want), sizeBudget)
-			return false
-		}
-		if err := os.WriteFile(path, want, 0o644); err != nil {
-			failf("fixtures", "write: %v", err)
-			return false
-		}
-	}
-	return check(path, want, f, st)
+	return fmt.Sprintf("empty_root 1, hash_checks %d, trees %d, inclusion %d (published %d, generated %d; valid %d, invalid %d; rfc9162_valid overrides %d: %d right-edge truncated + %d over-long), %d values re-derived with the module, %d recorded upstream VerifyInclusion calls all as asserted, %d InclusionProof/MPath pairs equal, 9 verbatim blocks, fixture byte-identical to regeneration (%d bytes)",
+		cc.hashChecks, cc.trees, cc.inclusion, cc.published, cc.generated, cc.valid, cc.invalid,
+		cc.overrides, st.truncAccepted, st.extended, cc.values, st.upstreamCallsRecorded, st.inclusionProofComparable, len(raw)), append(problems, fails...)
 }

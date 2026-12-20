@@ -29,19 +29,25 @@ flag, a missing or empty path or a positional argument is one
 `FAIL usage: ...` line; any of these exits 1. `-h` prints usage to stderr and
 exits 0.
 
-`-ours` requires the sections `constants`, `trees`, `walk_accepts` and
-`walk_refusals` to be present and non-empty, and every tree with entries to
-publish paths. It checks each tree's root, `depth` (the longest proof from
-transparency-dev/merkle's prover) and paths, every `walk_accepts` case, and the
-in-scope `walk_refusals` cases (`index_out_of_range` and `wrong_path_length`,
-each refused with transparency-dev/merkle's matching error). Unknown fields are
-ignored; a field it reads that is missing or has the wrong JSON type is a
-failure. The only skips, counted and named on the `OK ours` line, are an
-in-scope refusal whose digest or a path node is not hex (no byte value exists)
-and an integer outside transparency-dev/merkle's `uint64`.
+`-ours` checks the library's own known answers, `vectors/merkle.json`, with
+transparency-dev/merkle v0.0.2, the verifier this program holds the fixture to,
+through the shared checker in `interop/go/ours` (`ours.go` is the adapter).
+Every root of every prefix of every tree must equal `compact.Range`'s and
+`testonly.Tree`'s; every inclusion and consistency proof must equal the one
+`testonly.Tree` gives and the one built from `proof.Inclusion` and
+`proof.Consistency`'s node IDs by `Nodes.Rehash`, whose node IDs must be the
+file's subtrees, and must verify; and every refusal an RFC 9162 verifier must
+make must be refused, with transparency-dev/merkle's matching error, against
+every root the checker offers. The refusals whose leaf, old root or node is a
+number or null are not asked, and are counted. The refusals v0.0.2 accepts are
+pinned: a node of the wrong length (v0.0.2 checks only the leaf hash's length),
+a consistency proof from size 0 with no nodes, and equal sizes with an old root
+of 31 bytes. Each is named in `ours.go` with its reason, and any other outcome
+fails.
 
 The upstream files it reads are vendored under `testdata/` and compiled in, so
-it reads nothing outside this directory except the two paths it is given, and
+it reads nothing outside this directory except the two paths it is given. It
+builds against the shared checker in `../ours` (a `replace` in `go.mod`), and
 needs no network once the Go module cache is warm. `NOTICE` lists each upstream
 source, its version and license, the files here that hold its material, and
 every vendored file; the license texts are in the `LICENSE-*` files.

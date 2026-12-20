@@ -4,11 +4,7 @@
 package main
 
 import (
-	"bytes"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io"
 )
 
 // Fixture is the shared interop fixture schema (round 2: leaf_data_rule and
@@ -60,36 +56,6 @@ type Inclusion struct {
 	Valid               bool     `json:"valid"`
 	RFC9162Valid        *bool    `json:"rfc9162_valid,omitempty"`
 	UpstreamExpectation string   `json:"upstream_expectation"`
-}
-
-// parseFixture decodes a fixture file strictly: an unknown field, a value of
-// the wrong type or anything after the one JSON object is an error.
-func parseFixture(raw []byte) (*Fixture, error) {
-	var f Fixture
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return nil, err
-	}
-	var extra json.RawMessage
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, errors.New("data after the fixture object")
-	}
-	return &f, nil
-}
-
-// canonical renders the fixture as 2-space indented JSON with no HTML escaping
-// and a trailing newline; -write produces exactly these bytes and the check
-// requires the file to equal them.
-func canonical(f *Fixture) []byte {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(f); err != nil {
-		panic(err)
-	}
-	return b.Bytes()
 }
 
 func hx(b []byte) string { return hex.EncodeToString(b) }

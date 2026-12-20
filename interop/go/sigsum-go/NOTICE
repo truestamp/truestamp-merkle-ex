@@ -12,18 +12,23 @@ sigsum.org/sigsum-go
 
   Upstream files the material comes from:
     pkg/proof/proof_test.go       lines 18-38, 66-111, 133-151, 164-184, 202-207
-    pkg/merkle/tree_test.go       lines 63-86, 90-117, 121-158, 257-262,
-                                  355-360, 362-370
+    pkg/merkle/tree_test.go       lines 63-86, 90-117, 121-158, 257-297,
+                                  301-351, 355-360, 362-370
     pkg/types/tree_head_test.go   lines 152-159, 450-455
     tests/sigsum-submit-test      lines 31-38, quoted in a comment
     doc/tools.md                  lines 268-269, 424-425, 430-440, 446-449, 454-465
-    pkg/merkle/verify.go          two error message fragments, lines 104 and 108
+    pkg/merkle/verify.go          error message fragments and a comment, lines
+                                  27, 35, 38, 60, 86, 90, 104 and 108
+    pkg/crypto/crypto.go          an error message fragment, line 103
 
   Files here that contain it:
-    upstream.go   the lines above; each block names its file and line range
+    upstream.go   the lines of the test files, tests/sigsum-submit-test and
+                  doc/tools.md above; each block names its file and line range
                   and is marked "verbatim"
-    main.go       short upstream expressions and line references quoted in
-                  fixture entry names
+    ours.go       the verify.go and crypto.go fragments, which -ours expects
+                  sigsum's refusals to contain
+    main.go       short upstream expressions, line references and the
+                  verify.go line 86 message, quoted in fixture entry names
     text.go       short upstream fragments quoted in the fixture's prose
 
   Vendored upstream data files: none.

@@ -30,6 +30,13 @@ Upstream: golang.org/x/mod
                    note_test.go, client_test.go)
     edges.go       the TestTree leaf format "leaf %d" in case names
                    (tlog_test.go)
+    consistency.go the TestTree leaf format "leaf %d" and the failure text
+                   "corrupt proof hash #%d" in case names, and the test names
+                   and line numbers of client_test.go and client.go they cite
+                   (tlog_test.go, client_test.go, client.go)
+    ours.go        the short error texts "tlog: invalid inputs in
+                   CheckRecord", "tlog: invalid inputs in CheckTree" and
+                   "invalid transparency proof" (tlog.go)
     clientpath.go  sumdb client error texts, and the call sequence of the
                    sumdb client and of the test log's addRecord (client.go,
                    client_test.go, tile.go)
@@ -42,6 +49,5 @@ Upstream: golang.org/x/mod
   module also ships a PATENTS grant for the Go project; it is not reproduced
   here because none of the upstream implementation is.
 
-Files here with no upstream material (Apache-2.0 only): reference.go, ours.go,
-go.mod, go.sum, README.md. ours.go takes tlog's error texts from tlog at run
-time instead of quoting them.
+Files here with no upstream material (Apache-2.0 only): reference.go, go.mod,
+go.sum, README.md.

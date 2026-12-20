@@ -2,147 +2,170 @@
 # SPDX-License-Identifier: Apache-2.0
 
 defmodule Truestamp.Merkle.SecurityTest do
+  # The properties SECURITY.md relies on, over random trees of random leaf data.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Truestamp.Merkle.TestHelpers
+
   alias Truestamp.Merkle
-  alias Truestamp.Merkle.{Generators, RFC9162}
+  alias Truestamp.Merkle.Generators
 
-  # Trees of 2 to 40 entries with distinct keys and, almost surely, distinct digests.
-  defp tree_gen(min \\ 2) do
+  defp tree_and_leaf(leaves_generator \\ Generators.leaves()) do
     gen all(
-          entries <- list_of(Generators.entry(), min_length: min, max_length: 40),
-          unique = Enum.uniq_by(entries, & &1["key"]),
-          length(unique) >= min
+          leaves <- leaves_generator,
+          m <- integer(0..(length(leaves) - 1))
         ) do
-      unique
+      tree = Merkle.new(leaves)
+      {:ok, proof} = Merkle.inclusion_proof(tree, m)
+      {tree, Enum.at(leaves, m), proof}
     end
   end
 
-  defp flip_last_char(hex) do
-    String.slice(hex, 0..-2//1) <> if(String.last(hex) == "0", do: "1", else: "0")
-  end
+  property "a proof verifies against its tree's head, and no other size's" do
+    check all({tree, leaf, proof} <- tree_and_leaf(), other <- integer(0..200)) do
+      assert Merkle.verify_inclusion(leaf, proof, Merkle.tree_head(tree))
 
-  property "every entry's proof verifies against its tree's root" do
-    check all(entries <- tree_gen(1)) do
-      tree = Merkle.new(entries)
-      root = Merkle.root(tree)
-
-      for %{"key" => key, "hash" => digest} <- entries do
-        assert Merkle.verify(digest, Merkle.proof(tree, key), root)
-      end
+      if other != Merkle.size(tree),
+        do: refute(Merkle.verify_inclusion(leaf, proof, {other, root_of(tree)}))
     end
   end
 
-  property "changing any one node of a path makes it fail" do
-    check all(entries <- tree_gen(), position <- integer(0..63)) do
-      tree = Merkle.new(entries)
-      %{"key" => key, "hash" => digest} = hd(entries)
-      proof = Merkle.proof(tree, key)
+  property "changing any one bit of any node of any leaf's path makes it fail" do
+    check all(
+            {tree, leaf, proof} <- tree_and_leaf(Generators.leaves(70, 2)),
+            i <- integer(0..(length(proof.inclusion_path) - 1)),
+            bit <- integer(0..255),
+            max_runs: 500
+          ) do
+      path = List.update_at(proof.inclusion_path, i, &flip(&1, bit))
 
-      # Two or more entries always give a path of at least one node.
-      assert [_ | _] = proof.path
-      i = rem(position, length(proof.path))
-      altered = List.update_at(proof.path, i, &flip_last_char/1)
-
-      refute Merkle.verify(digest, %{proof | path: altered}, Merkle.root(tree))
-    end
-  end
-
-  property "dropping, adding or reordering nodes makes a path fail" do
-    check all(entries <- tree_gen(4)) do
-      tree = Merkle.new(entries)
-      root = Merkle.root(tree)
-
-      # The first leaf's path is the full depth, at least two nodes for four or more
-      # entries, and nodes at different heights differ, so reversing it changes it.
-      {key, digest} = hd(tree.leaves)
-      proof = Merkle.proof(tree, key)
-      assert length(proof.path) == tree.tree_depth
-      assert length(proof.path) >= 2
-      refute Merkle.verify(digest, %{proof | path: Enum.drop(proof.path, -1)}, root)
-      refute Merkle.verify(digest, %{proof | path: proof.path ++ [root]}, root)
-      refute Merkle.verify(digest, %{proof | path: Enum.reverse(proof.path)}, root)
-    end
-  end
-
-  property "a proof moved to another index of the same tree fails" do
-    check all(entries <- tree_gen(), shift <- integer(1..39)) do
-      tree = Merkle.new(entries)
-      %{"key" => key, "hash" => digest} = hd(entries)
-      proof = Merkle.proof(tree, key)
-      other = rem(proof.leaf_index + shift, proof.tree_size)
-
-      if other != proof.leaf_index do
-        refute Merkle.verify(digest, %{proof | leaf_index: other}, Merkle.root(tree))
-      end
-
-      # The unmoved proof verifies, so a refusal above is about the index.
-      assert Merkle.verify(digest, proof, Merkle.root(tree))
-    end
-  end
-
-  # A tree's leaves are its digests in key order; keys are not hashed.
-  defp leaf_digests(entries), do: entries |> Enum.sort_by(& &1["key"]) |> Enum.map(& &1["hash"])
-
-  property "a proof from one tree fails against a tree whose digests, in key order, differ" do
-    check all(a <- tree_gen(1), b <- tree_gen(1), leaf_digests(a) != leaf_digests(b)) do
-      %{"key" => key, "hash" => digest} = hd(a)
-      proof = Merkle.proof(Merkle.new(a), key)
-
-      refute Merkle.verify(digest, proof, Merkle.root(Merkle.new(b)))
-    end
-  end
-
-  test "trees with other keys but the same digests in the same order share a root" do
-    [d1, d2] = for label <- ["x", "y"], do: RFC9162.hex(RFC9162.sha256(label))
-    a = [%{"key" => "a1", "hash" => d1}, %{"key" => "a2", "hash" => d2}]
-    b = [%{"key" => "b1", "hash" => d1}, %{"key" => "b2", "hash" => d2}]
-
-    # Keys only order the leaves, so the proofs are interchangeable.
-    assert Merkle.root(Merkle.new(a)) == Merkle.root(Merkle.new(b))
-    assert Merkle.verify(d1, Merkle.proof(Merkle.new(a), "a1"), Merkle.root(Merkle.new(b)))
-  end
-
-  property "an interior node presented as a leaf, with the path above it, fails" do
-    check all(entries <- tree_gen()) do
-      tree = Merkle.new(entries)
-      root = Merkle.root(tree)
-
-      # The first leaf always has a sibling at the bottom level, so dropping the path's
-      # first node leaves exactly the path above the node they make.
-      {key, _digest} = hd(tree.leaves)
-      proof = Merkle.proof(tree, key)
-      [_first | above] = proof.path
-
-      # The node one level up from this leaf, its index and the size of its level.
-      level1 = Enum.at(tree.tree_levels, 1)
-      index = div(proof.leaf_index, 2)
-      node = elem(level1, index)
-      size = tuple_size(level1)
-
-      # Walked up from the node as it stands, the path above reaches the root...
-      above_bytes = Enum.map(above, &RFC9162.unhex/1)
-      assert RFC9162.hex(RFC9162.walk_from(node, index, size, above_bytes)) == root
-
-      # ...but presented as a leaf it is hashed with 0x00 first, so it does not.
-      refute Merkle.verify(
-               RFC9162.hex(node),
-               %{leaf_index: index, tree_size: size, path: above},
-               root
+      refute Merkle.verify_inclusion(
+               leaf,
+               %{proof | inclusion_path: path},
+               Merkle.tree_head(tree)
              )
     end
   end
 
-  property "proofs are deterministic, and every node is 64 lowercase hex characters" do
-    check all(entries <- tree_gen(1)) do
-      tree = Merkle.new(entries)
+  property "changing any one bit of any node, or of the old root, makes a consistency proof fail" do
+    check all(
+            leaves <- Generators.leaves(70, 2),
+            m <- integer(1..(length(leaves) - 1)),
+            bit <- integer(0..255),
+            k <- integer(0..64),
+            max_runs: 500
+          ) do
+      tree = Merkle.new(leaves)
+      {:ok, old_root} = Merkle.root(tree, m)
+      {:ok, proof} = Merkle.consistency_proof(tree, m, length(leaves))
+      i = rem(k, length(proof.consistency_path))
+      path = List.update_at(proof.consistency_path, i, &flip(&1, bit))
 
-      for %{"key" => key} <- entries do
-        proof = Merkle.proof(tree, key)
-        assert proof == Merkle.proof(Merkle.new(Enum.shuffle(entries)), key)
-        assert Enum.all?(proof.path, &(&1 =~ ~r/\A[0-9a-f]{64}\z/))
-        assert length(proof.path) <= tree.tree_depth
+      refute Merkle.verify_consistency(
+               {m, old_root},
+               %{proof | consistency_path: path},
+               Merkle.tree_head(tree)
+             )
+
+      refute Merkle.verify_consistency({m, flip(old_root, bit)}, proof, Merkle.tree_head(tree))
+    end
+  end
+
+  property "dropping, adding or reordering nodes makes any leaf's path fail" do
+    check all({tree, leaf, proof} <- tree_and_leaf(Generators.leaves(70, 2))) do
+      [first | rest] = proof.inclusion_path
+
+      for path <- [rest, [first | proof.inclusion_path], rest ++ [first]],
+          path != proof.inclusion_path do
+        refute Merkle.verify_inclusion(
+                 leaf,
+                 %{proof | inclusion_path: path},
+                 Merkle.tree_head(tree)
+               )
+      end
+    end
+  end
+
+  property "a proof moved to another index of a tree of distinct leaves fails" do
+    # With a repeated leaf it can verify: in ["a", "a"], leaf 0's sibling is leaf 1's
+    # hash, which is its own. The proof then shows the data is in the tree, at either
+    # place, which is true.
+    distinct = uniq_list_of(Generators.leaf_data(), min_length: 2, max_length: 40)
+
+    check all({tree, leaf, proof} <- tree_and_leaf(distinct)) do
+      for other <- 0..(Merkle.size(tree) - 1), other != proof.leaf_index do
+        refute Merkle.verify_inclusion(leaf, %{proof | leaf_index: other}, Merkle.tree_head(tree))
+      end
+    end
+  end
+
+  property "a proof from one tree fails against another tree's root" do
+    check all(
+            a <- Generators.leaves(),
+            b <- Generators.leaves(),
+            a != b,
+            m <- integer(0..(length(a) - 1))
+          ) do
+      {:ok, proof} = Merkle.inclusion_proof(Merkle.new(a), m)
+
+      refute Merkle.verify_inclusion(
+               Enum.at(a, m),
+               proof,
+               {length(a), root_of(Merkle.new(b))}
+             )
+    end
+  end
+
+  property "an interior node can never pose as leaf data" do
+    # A node's hash is SHA-256(0x01 || left || right). Given as leaf data it is hashed
+    # again, with 0x00, so it stands in for nothing, at any position. Given as
+    # {:leaf_hash, node} it skips that prefix and can verify, which is why only a leaf hash
+    # the caller computed may be given that way.
+    check all(leaves <- Generators.leaves(70, 2)) do
+      tree = Merkle.new(leaves)
+      {:ok, node} = Merkle.root(tree, 2)
+
+      for size <- 1..length(leaves), index <- 0..(size - 1) do
+        {:ok, proof} = Merkle.inclusion_proof(tree, index, size)
+        {:ok, sized_root} = Merkle.root(tree, size)
+        refute Merkle.verify_inclusion(node, proof, {size, sized_root})
+        refute Merkle.verify_inclusion(hex(node), proof, {size, sized_root})
+      end
+
+      # The node over leaves 0 and 1, as the one leaf of a one-leaf tree, "reaches" the
+      # two-leaf root.
+      single = %{leaf_index: 0, tree_size: 1, inclusion_path: []}
+      assert Merkle.verify_inclusion({:leaf_hash, node}, single, {1, node})
+      refute Merkle.verify_inclusion(node, single, {1, node})
+    end
+  end
+
+  property "a consistency proof holds only for a tree that extends the old one" do
+    check all(
+            leaves <- Generators.leaves(40),
+            m <- integer(1..length(leaves)),
+            i <- integer(0..(length(leaves) - 1)),
+            replacement <- Generators.leaf_data(),
+            replacement != Enum.at(leaves, i)
+          ) do
+      n = length(leaves)
+      tree = Merkle.new(leaves)
+      {:ok, old_root} = Merkle.root(tree, m)
+      {:ok, proof} = Merkle.consistency_proof(tree, m, n)
+      old_head = {m, old_root}
+      assert Merkle.verify_consistency(old_head, proof, Merkle.tree_head(tree))
+
+      forked = Merkle.new(List.replace_at(leaves, i, replacement))
+      {:ok, forked_proof} = Merkle.consistency_proof(forked, m, n)
+
+      if i < m do
+        # The fork rewrote a leaf the old tree holds: no proof from it reaches the old root.
+        refute Merkle.verify_consistency(old_head, forked_proof, Merkle.tree_head(forked))
+      else
+        # It appended something else: it does extend the old tree, but not to this root.
+        assert Merkle.verify_consistency(old_head, forked_proof, Merkle.tree_head(forked))
+        refute Merkle.verify_consistency(old_head, forked_proof, Merkle.tree_head(tree))
       end
     end
   end

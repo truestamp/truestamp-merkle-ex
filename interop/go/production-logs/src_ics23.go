@@ -236,7 +236,7 @@ func (b *builder) ics23() []ics23FileResult {
 				continue
 			}
 			ld := ics23LeafData(ex.Key, ex.Value)
-			b.expect(bytes.Equal(leaf, rfc6962.DefaultHasher.HashLeaf(ld)) && bytes.Equal(leaf, refLeaf(ld)), "ics23 %s %s: LeafOp.Apply is not SHA-256(0x00 || leaf data)", fdesc.file, e.label)
+			b.expect(bytes.Equal(leaf, rfc6962.DefaultHasher.HashLeaf(ld)) && bytes.Equal(leaf, ref.Leaf(ld)), "ics23 %s %s: LeafOp.Apply is not SHA-256(0x00 || leaf data)", fdesc.file, e.label)
 			path, sides, err := ics23Sides(ex)
 			if err != nil {
 				b.fail("ics23 %s %s: %v", fdesc.file, e.label, err)
@@ -246,9 +246,9 @@ func (b *builder) ics23() []ics23FileResult {
 			r := leaf
 			for i, op := range ex.Path {
 				next, err := op.Apply(r)
-				want := refNode(r, path[i])
+				want := ref.Node(r, path[i])
 				if sides[i] {
-					want = refNode(path[i], r)
+					want = ref.Node(path[i], r)
 				}
 				b.expect(err == nil && bytes.Equal(next, want), "ics23 %s %s: inner op %d is not the RFC node hash", fdesc.file, e.label, i)
 				r = next

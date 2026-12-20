@@ -63,7 +63,7 @@ func (b *builder) rekorTiles() {
 	b.expect(len(rekorTilesInvalidHash) == 32 && rekorTilesInvalidHash[0] == 0 && rekorTilesHash[0] == 0x59 && bytes.Equal(rekorTilesInvalidHash[1:], rekorTilesHash[1:]),
 		"rekor-tiles 'invalid hash' is not hash with its first byte 0x59 changed to 0x00")
 	leaf := h.HashLeaf(rekorTilesBody)
-	b.expect(bytes.Equal(leaf, mustHex(rekorConsHash)) && bytes.Equal(leaf, refLeaf(rekorTilesBody)), "rekor-tiles leaf is not the rekor v1.5.4 entry 1 leaf hash")
+	b.expect(bytes.Equal(leaf, mustHex(rekorConsHash)) && bytes.Equal(leaf, ref.Leaf(rekorTilesBody)), "rekor-tiles leaf is not the rekor v1.5.4 entry 1 leaf hash")
 	for _, c := range rekorTilesCases {
 		exp := "valid"
 		if c.wantErr {

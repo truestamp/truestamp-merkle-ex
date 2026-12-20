@@ -93,9 +93,9 @@ vendor_manifest.go and checked on every run).
 8. github.com/transparency-dev/merkle
    Version:  v0.0.2
    License:  Apache-2.0 (LICENSE-transparency-dev-merkle, the module's LICENSE)
-   Material: ours.go (two error-text fragments, "index is beyond size" and
-             "wrong proof size", quoted from proof/verify.go:59 and :67). The
-             module is also a compiled-in dependency (below).
+   Material: ours.go (error-text fragments quoted from proof/verify.go:33,
+             59, 62, 67, 81, 84, 90, 94 and 107). The module is also a
+             compiled-in dependency (below).
 
 9. github.com/confio/proofs-tendermint
    Version:  v0.6.1

@@ -9,6 +9,7 @@ require (
 	github.com/transparency-dev/serverless-log v0.0.0-20260922103222-068d1cc47e5e
 	github.com/transparency-dev/tessera v1.0.4
 	golang.org/x/mod v0.40.0
+	github.com/truestamp/truestamp-merkle-ex/interop/go/ours v0.0.0
 )
 
 require (
@@ -18,3 +19,5 @@ require (
 	golang.org/x/sys v0.45.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+replace github.com/truestamp/truestamp-merkle-ex/interop/go/ours => ../ours

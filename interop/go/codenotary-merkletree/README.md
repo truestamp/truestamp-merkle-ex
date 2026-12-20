@@ -29,19 +29,21 @@ directory:
   re-derives every value in it with the module's functions. `-write`
   regenerates the file first.
 - **`-ours <path>`** (one line, `OK ours github.com/codenotary/merkletree@v0.1.2: ...`).
-  Checks the library's own vectors with the module's functions: every tree
-  root (`MTH`, and `Append`/`Root` on a store, the empty tree included),
-  every depth (the longest `InclusionProof` path, and `Depth` for a non-empty
-  tree), every path (`MPath`, `InclusionProof`, `Path.VerifyInclusion` with
-  `at = tree_size - 1`), every `walk_accepts` case, and the
-  `index_out_of_range` and `wrong_path_length` `walk_refusals` cases.
-  `constants`, `trees`, `walk_accepts` and `walk_refusals` must be present
-  and non-empty, and a tree with entries must list paths. Unknown fields are
-  ignored; a missing or mistyped field in a checked case fails. The only
-  skips are a digest or path node that is not hex and an integer outside the
-  module's `uint64` arguments, and the OK line counts and names each one
-  (with the current vectors, one: "the path length is checked before any
-  node", whose node is "bad").
+  Checks the library's own known answers, `vectors/merkle.json`, with the
+  module's functions, through the shared checker in `interop/go/ours`
+  (`ours.go` is the adapter). Every root of every prefix of every tree must
+  equal `MTH` and `Root` of a store built with `Append`; every inclusion
+  proof must equal `InclusionProof` on a store and `MPath`, and pass
+  `Path.VerifyInclusion` with `at = tree_size - 1`; every consistency proof
+  must equal `ConsistencyProof` on a store and `MProof`, and pass
+  `Path.VerifyConsistency`; and every refusal an RFC 9162 verifier must make
+  must be refused against every root the checker offers. The module names a
+  tree by `at = tree_size - 1` and holds hashes as `[32]byte`, so it cannot
+  be asked about a size of 0 or a hash of another length, and the checker
+  skips those cases. They and the refusals the module accepts are pinned,
+  each named in `ours.go` with its reason, and any other outcome fails. The
+  refusals whose leaf, old root or node is a number or null are not asked,
+  and are counted.
 
 Each problem prints one line: `FAIL usage: ...` for a bad command line (an
 unknown flag, a missing or empty value, a repeated flag, a stray argument,
@@ -53,11 +55,11 @@ means exit status 1, and a panic in either check becomes a FAIL line.
 index and the last-leaf position meet after the last node and the hash
 equals the root, so it accepts a valid path with nodes appended and some
 right-edge prefixes. The fixture records these cases as `rfc9162_valid`
-overrides. Under `-ours` the module accepts exactly two `wrong_path_length`
-refusals ("one node extra", "a node for one entry"), and
-`laxAcceptedWrongLength` in `ours.go` pins that number, so a change fails.
+overrides. Under `-ours` the module accepts exactly three inclusion refusals
+("one node extra", "65 nodes for index 0 of 2^64 - 1 leaves" and "a node for
+one leaf"), which `ours.go` pins by name.
 
-Needs Go 1.26 and github.com/codenotary/merkletree v0.1.2, which `go.sum`
-pins. With a warm module cache it runs offline
+Needs Go 1.26, github.com/codenotary/merkletree v0.1.2, which `go.sum`
+pins, and the shared checker in `../ours` (a `replace` in `go.mod`). With a warm module cache it runs offline
 (`GOFLAGS=-mod=mod GOPROXY=off GOTOOLCHAIN=local`). `NOTICE` lists the
 upstream material here and its license (`LICENSE-codenotary-merkletree`).

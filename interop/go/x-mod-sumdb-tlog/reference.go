@@ -3,87 +3,67 @@
 
 package main
 
-// An independent RFC 9162 section 2.1 reference, written from the RFC text
-// with crypto/sha256 only, used to decide whether tlog deviates anywhere.
-// It never produces fixture values; it only has to agree with tlog.
+// The independent RFC 9162 section 2.1 reference of interop/go/ours, written from
+// the RFC text with crypto/sha256 only, used to decide whether tlog deviates
+// anywhere. It never produces fixture values; it only has to agree with tlog.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 	"golang.org/x/mod/sumdb/tlog"
 )
 
-func rfcNode(l, r tlog.Hash) tlog.Hash {
-	b := make([]byte, 0, 65)
-	b = append(b, 0x01)
-	b = append(b, l[:]...)
-	b = append(b, r[:]...)
-	return sha256.Sum256(b)
-}
+// rfcNode, rfcMTH, rfcPath, rfcProof, rfcVerify and rfcVerifyConsistency are the
+// reference's, on tlog's types. A negative size or index fails: the RFC's are unsigned.
+func rfcNode(l, r tlog.Hash) tlog.Hash { return tlog.Hash(ours.RFC9162.Node(l[:], r[:])) }
 
-// largest power of two strictly smaller than n (n >= 2)
-func rfcSplit(n int) int {
-	k := 1
-	for k<<1 < n {
-		k <<= 1
-	}
-	return k
-}
+func rfcMTH(leaves []tlog.Hash) tlog.Hash { return tlog.Hash(ours.RFC9162.MTH(ours.Bytes(leaves))) }
 
-// RFC 9162 2.1.1 MTH over leaf hashes (the leaf hash of d(i) is MTH({d(i)})).
-func rfcMTH(leaves []tlog.Hash) tlog.Hash {
-	switch n := len(leaves); n {
-	case 0:
-		return sha256.Sum256(nil)
-	case 1:
-		return leaves[0]
-	default:
-		k := rfcSplit(n)
-		return rfcNode(rfcMTH(leaves[:k]), rfcMTH(leaves[k:]))
-	}
-}
-
-// RFC 9162 2.1.3.1 PATH(m, D[n]), bottom to top.
 func rfcPath(m int, leaves []tlog.Hash) []tlog.Hash {
-	n := len(leaves)
-	if n <= 1 {
-		return []tlog.Hash{}
-	}
-	k := rfcSplit(n)
-	if m < k {
-		return append(rfcPath(m, leaves[:k]), rfcMTH(leaves[k:]))
-	}
-	return append(rfcPath(m-k, leaves[k:]), rfcMTH(leaves[:k]))
+	return ours.Hashes[tlog.Hash](ours.RFC9162.Path(uint64(m), ours.Bytes(leaves)))
 }
 
-// RFC 9162 2.1.3.2 verification algorithm, step by step.
+func rfcProof(m int, leaves []tlog.Hash) []tlog.Hash {
+	return ours.Hashes[tlog.Hash](ours.RFC9162.Proof(uint64(m), ours.Bytes(leaves)))
+}
+
 func rfcVerify(index, size int64, leaf tlog.Hash, path []tlog.Hash, root tlog.Hash) bool {
-	if index < 0 || size < 0 || index >= size {
-		return false
+	return ours.RFC9162.VerifyInclusionInt64(leaf[:], index, size, ours.Bytes(path), root[:])
+}
+
+func rfcVerifyConsistency(size1, size2 int64, path []tlog.Hash, root1, root2 tlog.Hash) bool {
+	return size1 >= 0 && size2 >= 0 && ours.RFC9162.VerifyConsistency(uint64(size1), uint64(size2), ours.Bytes(path), root1[:], root2[:])
+}
+
+func tlogCheckTree(size1, size2 int64, path []tlog.Hash, root1, root2 tlog.Hash) bool {
+	return tlog.CheckTree(tlog.TreeProof(path), size2, root2, size1, root1) == nil
+}
+
+// rfcVerifyConsistencyCase is the RFC 9162 section 2.1.4.2 answer for a
+// fixture case.
+func rfcVerifyConsistencyCase(c Consistency) (bool, error) {
+	r1, err := parseHex(c.Root1)
+	if err != nil {
+		return false, err
 	}
-	fn, sn := index, size-1
-	r := leaf
-	for _, p := range path {
-		if sn == 0 {
-			return false
-		}
-		if fn&1 == 1 || fn == sn {
-			r = rfcNode(p, r)
-			if fn&1 == 0 {
-				for fn&1 == 0 && fn != 0 {
-					fn >>= 1
-					sn >>= 1
-				}
-			}
-		} else {
-			r = rfcNode(r, p)
-		}
-		fn >>= 1
-		sn >>= 1
+	r2, err := parseHex(c.Root2)
+	if err != nil {
+		return false, err
 	}
-	return sn == 0 && r == root
+	var p []tlog.Hash
+	for _, s := range c.Path {
+		h, err := parseHex(s)
+		if err != nil {
+			return false, err
+		}
+		p = append(p, h)
+	}
+	return rfcVerifyConsistency(c.TreeSize1, c.TreeSize2, p, r1, r2), nil
 }
 
 func tlogVerify(index, size int64, leaf tlog.Hash, path []tlog.Hash, root tlog.Hash) bool {
@@ -115,67 +95,40 @@ func rfcVerifyCase(c Inclusion) (bool, error) {
 // used only to measure what each edge case tests. checkIndex is step 1 (fail
 // when leaf_index >= tree_size); checkLength is the two path-length rules
 // (fail when sn is 0 with path left, and require sn == 0 at the end). With
-// both on it is rfcVerify.
+// both on it is rfcVerify. The edge cases' indexes and sizes are not negative.
 func rfcVariant(index, size int64, leaf tlog.Hash, path []tlog.Hash, root tlog.Hash, checkIndex, checkLength bool) bool {
 	if checkIndex && (index < 0 || size < 0 || index >= size) {
 		return false
 	}
-	fn, sn := index, size-1
+	w := ours.Walk{FN: uint64(index), SN: uint64(size) - 1}
 	r := leaf
 	for _, p := range path {
-		if checkLength && sn == 0 {
+		if checkLength && w.SN == 0 {
 			return false
 		}
-		if fn&1 == 1 || fn == sn {
+		if w.Step() {
 			r = rfcNode(p, r)
-			if fn&1 == 0 {
-				for fn&1 == 0 && fn != 0 {
-					fn >>= 1
-					sn >>= 1
-				}
-			}
 		} else {
 			r = rfcNode(r, p)
 		}
-		fn >>= 1
-		sn >>= 1
 	}
-	if checkLength && sn != 0 {
-		return false
-	}
-	return r == root
+	return (!checkLength || w.SN == 0) && r == root
 }
 
 // rfcEndState runs the RFC 9162 section 2.1.3.2 loop over the whole path with
 // no checks and returns fn and sn at the end.
-func rfcEndState(index, size int64, pathLen int) (int64, int64) {
-	fn, sn := index, size-1
-	for i := 0; i < pathLen; i++ {
-		if fn&1 == 0 && fn == sn {
-			for fn&1 == 0 && fn != 0 {
-				fn >>= 1
-				sn >>= 1
-			}
-		}
-		fn >>= 1
-		sn >>= 1
+func rfcEndState(index, size int64, pathLen int) (fn, sn uint64) {
+	w := ours.Walk{FN: uint64(index), SN: uint64(size) - 1}
+	for range pathLen {
+		w.Step()
 	}
-	return fn, sn
+	return w.FN, w.SN
 }
 
 // bitsOnly is the classic index-bit fold that ignores tree_size and the path
 // length: right child when the index bit is 1, left child otherwise.
 func bitsOnly(index int64, leaf tlog.Hash, path []tlog.Hash, root tlog.Hash) bool {
-	r := leaf
-	for _, p := range path {
-		if index&1 == 1 {
-			r = rfcNode(p, r)
-		} else {
-			r = rfcNode(r, p)
-		}
-		index >>= 1
-	}
-	return r == root
+	return bytes.Equal(ours.RFC9162.IndexBitRoot(leaf[:], uint64(index), ours.Bytes(path)), root[:])
 }
 
 // trapStats says, per edge kind, how many cases a verifier missing one rule
@@ -211,7 +164,7 @@ func trapCounts(cases []Inclusion, meta []edgeMeta) trapStats {
 		}
 		switch mt.kind {
 		case edgeShort:
-			k := splitPoint(mt.n)
+			k := int64(ours.Split(uint64(mt.n)))
 			size, idx := k, mt.m
 			if mt.m >= k {
 				size, idx = mt.n-k, mt.m-k
@@ -234,10 +187,11 @@ func trapCounts(cases []Inclusion, meta []edgeMeta) trapStats {
 	return ts
 }
 
-// extraChecks compares tlog to the RFC reference over every fixture tree and
-// inclusion case plus structural edge cases, confirms the published
-// consistency proof and tree size 0 behavior, and measures the edge cases with
-// the lenient verifier variants. It returns a summary for the OK line.
+// extraChecks compares tlog to the RFC reference over every fixture tree,
+// inclusion case and consistency case plus structural edge cases, confirms the
+// published consistency proof and tree size 0 behavior, and measures the edge
+// cases with the lenient verifier variants. It returns a summary for the OK
+// line.
 func extraChecks(c *checker, f *Fixture) string {
 	n := 0
 	agree := func(what string, index, size int64, leaf tlog.Hash, path []tlog.Hash, root tlog.Hash) {
@@ -245,6 +199,14 @@ func extraChecks(c *checker, f *Fixture) string {
 		b := rfcVerify(index, size, leaf, path, root)
 		if a != b {
 			c.fail("deviation: %s: tlog.CheckRecord=%v, RFC 9162 2.1.3.2=%v", what, a, b)
+		}
+		n++
+	}
+	agreeTree := func(what string, size1, size2 int64, path []tlog.Hash, root1, root2 tlog.Hash) {
+		a := tlogCheckTree(size1, size2, path, root1, root2)
+		b := rfcVerifyConsistency(size1, size2, path, root1, root2)
+		if a != b {
+			c.fail("deviation: %s: tlog.CheckTree=%v, RFC 9162 2.1.4.2=%v", what, a, b)
 		}
 		n++
 	}
@@ -282,7 +244,7 @@ func extraChecks(c *checker, f *Fixture) string {
 				continue
 			}
 			rp := rfcPath(int(m), leaves)
-			if !equalProof(p, rp) {
+			if !slices.Equal(p, rp) {
 				c.fail("deviation: tree %q index %d: RFC 9162 PATH differs from tlog.ProveRecord", t.Name, m)
 			}
 			n++
@@ -305,6 +267,45 @@ func extraChecks(c *checker, f *Fixture) string {
 				agree(label+" sibling index", m^1, t.TreeSize, leaf, p, root)
 			}
 		}
+		// Every tree proof: RFC PROOF == tlog.ProveTree, and both verifiers
+		// agree on it.
+		for m := int64(1); m <= t.TreeSize; m++ {
+			p, err := tlog.ProveTree(t.TreeSize, m, s)
+			if err != nil {
+				c.fail("tree %q: ProveTree(%d, %d): %v", t.Name, t.TreeSize, m, err)
+				continue
+			}
+			if !slices.Equal(tlog.RecordProof(p), rfcProof(int(m), leaves)) {
+				c.fail("deviation: tree %q: RFC 9162 PROOF(%d) differs from tlog.ProveTree", t.Name, m)
+			}
+			n++
+			agreeTree(fmt.Sprintf("tree %q ProveTree(%d, %d)", t.Name, t.TreeSize, m), m, t.TreeSize, p, rfcMTH(leaves[:m]), root)
+		}
+	}
+
+	// Every consistency case: tlog against RFC 9162 section 2.1.4.2. A
+	// disagreement is allowed only where the case records the RFC answer in
+	// rfc9162_valid.
+	for _, in := range f.Consistency {
+		r1, _ := parseHex(in.Root1)
+		r2, _ := parseHex(in.Root2)
+		var p []tlog.Hash
+		for _, s := range in.Path {
+			h, _ := parseHex(s)
+			p = append(p, h)
+		}
+		if !treeReturns(in.TreeSize2, in.TreeSize1, len(p)) {
+			continue // checkConsistency reports it
+		}
+		a := tlogCheckTree(in.TreeSize1, in.TreeSize2, p, r1, r2)
+		b := rfcVerifyConsistency(in.TreeSize1, in.TreeSize2, p, r1, r2)
+		switch {
+		case a != b && (in.RFC9162Valid == nil || *in.RFC9162Valid != b):
+			c.fail("deviation: consistency %q: tlog.CheckTree=%v, RFC 9162 2.1.4.2=%v, and rfc9162_valid does not record it", in.Name, a, b)
+		case a == b && in.RFC9162Valid != nil:
+			c.fail("consistency %q: rfc9162_valid is set, but tlog and RFC 9162 agree", in.Name)
+		}
+		n++
 	}
 
 	// Every inclusion case: tlog against RFC 9162 section 2.1.3.2. A
@@ -399,7 +400,22 @@ func extraChecks(c *checker, f *Fixture) string {
 
 	// The full upstream TestTree range, sizes 1..100 built incrementally as
 	// tlog_test.go:65-77 does: TreeHash vs MTH, ProveRecord vs PATH, and
-	// verifier agreement on each proof and each upstream corruption of it.
+	// verifier agreement on each proof and each upstream corruption of it. Tree
+	// proofs as tlog_test.go:186-212 makes them, through tlog.TileHashReader
+	// over tiles of height 2, must equal ProveTree over the stored hashes and
+	// RFC PROOF, and both verifiers must agree on each and on each upstream
+	// corruption of it.
+	var all []tlog.Hash
+	for i := int64(0); i < testTreeMaxSize; i++ {
+		all = append(all, tlog.RecordHash(fmt.Appendf(nil, testTreeLeafFormat, i)))
+	}
+	tiles, err := newTileStore(2, all) // tlog_test.go:64, testH = 2
+	if err != nil {
+		c.fail("TestTree range: tiles: %v", err)
+		return fmt.Sprintf("%d RFC 9162 reference checks", n)
+	}
+	var roots []tlog.Hash
+	treeProofs := 0
 	var st storage
 	var leaves []tlog.Hash
 	for i := int64(0); i < testTreeMaxSize; i++ {
@@ -419,7 +435,7 @@ func extraChecks(c *checker, f *Fixture) string {
 		n++
 		for m := int64(0); m < size; m++ {
 			p, err := tlog.ProveRecord(size, m, st)
-			if err != nil || !equalProof(p, rfcPath(int(m), leaves)) {
+			if err != nil || !slices.Equal(p, rfcPath(int(m), leaves)) {
 				c.fail("deviation: TestTree range size %d index %d: tlog.ProveRecord differs from RFC 9162 PATH", size, m)
 				continue
 			}
@@ -438,6 +454,41 @@ func extraChecks(c *checker, f *Fixture) string {
 				}
 			}
 		}
+		roots = append(roots, th)
+		thr := tlog.TileHashReader(tlog.Tree{N: size, Hash: th}, tiles)
+		for m := int64(1); m <= size; m++ {
+			label := fmt.Sprintf("TestTree range ProveTree(%d, %d)", size, m)
+			if h, err := tlog.TreeHash(m, thr); err != nil || h != roots[m-1] {
+				c.fail("%s: TreeHash(%d) through TileHashReader(%d) = %v, %v", label, m, size, h, err)
+				continue
+			}
+			p, err := tlog.ProveTree(size, m, thr)
+			if err != nil {
+				c.fail("%s through TileHashReader: %v", label, err)
+				continue
+			}
+			ps, err := tlog.ProveTree(size, m, st)
+			if err != nil || !slices.Equal(tlog.RecordProof(p), tlog.RecordProof(ps)) || !slices.Equal(tlog.RecordProof(p), rfcProof(int(m), leaves)) {
+				c.fail("deviation: %s: through TileHashReader, over the stored hashes and RFC 9162 PROOF differ (%v)", label, err)
+				continue
+			}
+			treeProofs++
+			agreeTree(label, m, size, p, roots[m-1], th)
+			if !tlogCheckTree(m, size, p, roots[m-1], th) {
+				c.fail("%s: CheckTree rejects ProveTree's proof", label)
+			}
+			for k := range p {
+				q := append(tlog.TreeProof{}, p...)
+				q[k][0] ^= 1
+				agreeTree(fmt.Sprintf("%s path element %d with a flipped bit", label, k), m, size, q, roots[m-1], th)
+				if tlogCheckTree(m, size, q, roots[m-1], th) {
+					c.fail("%s: CheckTree accepts path element %d with a flipped bit", label, k)
+				}
+			}
+		}
+	}
+	if treeProofs != testTreeMaxSize*(testTreeMaxSize+1)/2 {
+		c.fail("TestTree range: %d tree proofs checked, want %d", treeProofs, testTreeMaxSize*(testTreeMaxSize+1)/2)
 	}
 
 	// Tree size 0.
@@ -482,5 +533,5 @@ func extraChecks(c *checker, f *Fixture) string {
 		c.fail("CheckTree accepted tc's forked tree 5 inside tc2's tree 6")
 	}
 	n++
-	return fmt.Sprintf("%d RFC 9162 reference checks, %s", n, summary)
+	return fmt.Sprintf("%d RFC 9162 reference checks (%d TestTree tree proofs through tlog.TileHashReader), %s", n, treeProofs, summary)
 }

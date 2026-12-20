@@ -4,10 +4,10 @@
 // This file contains material copied from sigsum.org/sigsum-go@v0.14.1 (git
 // tag v0.14.1, commit ea106fe53c454bc5b8ece2ba56afc43d0f1f09dc): lines of
 // pkg/proof/proof_test.go, pkg/merkle/tree_test.go,
-// pkg/types/tree_head_test.go, tests/sigsum-submit-test and doc/tools.md,
-// and two error message fragments of pkg/merkle/verify.go. That material is
-// BSD-2-Clause, Copyright (c) 2021, The Sigsum Project Authors. Its license
-// text is LICENSE-sigsum-go in this directory; NOTICE lists it.
+// pkg/types/tree_head_test.go, tests/sigsum-submit-test and doc/tools.md.
+// That material is BSD-2-Clause, Copyright (c) 2021, The Sigsum Project
+// Authors. Its license text is LICENSE-sigsum-go in this directory; NOTICE
+// lists it.
 
 package main
 
@@ -35,10 +35,11 @@ import (
 // Package-level names so that verbatim lines from package merkle's tests
 // compile unchanged in package main. Each is the implementation's own function.
 var (
-	HashLeafNode     = merkle.HashLeafNode
-	HashInteriorNode = merkle.HashInteriorNode
-	NewTree          = merkle.NewTree
-	VerifyInclusion  = merkle.VerifyInclusion
+	HashLeafNode      = merkle.HashLeafNode
+	HashInteriorNode  = merkle.HashInteriorNode
+	NewTree           = merkle.NewTree
+	VerifyInclusion   = merkle.VerifyInclusion
+	VerifyConsistency = merkle.VerifyConsistency
 )
 
 // Type names so that verbatim lines from package types' tests compile unchanged.
@@ -368,8 +369,7 @@ func testInclusion(t fatalT) {
 }
 
 // TestConsistency formula node hashes over newLeaves(7),
-// pkg/merkle/tree_test.go:256-262 (the consistency paths themselves are out
-// of the fixture schema).
+// pkg/merkle/tree_test.go:256-262.
 // It returns hashes, h01, h23, h0123, h45, h456.
 func testConsistencyNodes() ([]crypto.Hash, crypto.Hash, crypto.Hash, crypto.Hash, crypto.Hash, crypto.Hash) {
 	// verbatim pkg/merkle/tree_test.go:257-262
@@ -381,6 +381,145 @@ func testConsistencyNodes() ([]crypto.Hash, crypto.Hash, crypto.Hash, crypto.Has
 	h456 := HashInteriorNode(&h45, &hashes[6])
 	// end verbatim
 	return hashes, h01, h23, h0123, h45, h456
+}
+
+// consistencyRow is the struct of TestConsistency's table,
+// pkg/merkle/tree_test.go:270-274.
+type consistencyRow struct {
+	m    uint64
+	n    uint64
+	path []crypto.Hash // nil for expected error
+}
+
+// TestConsistency table, pkg/merkle/tree_test.go:275-281: ProveConsistency(m, n)
+// over newLeaves(7) returns path, or an error where path is nil.
+func testConsistencyTable() []consistencyRow {
+	hashes, h01, _, h0123, h45, h456 := testConsistencyNodes()
+	return []consistencyRow{
+		// verbatim pkg/merkle/tree_test.go:275-281
+		{3, 7, []crypto.Hash{hashes[2], hashes[3], h01, h456}},
+		{4, 7, []crypto.Hash{h456}},
+		{6, 7, []crypto.Hash{h45, hashes[6], h0123}},
+		{6, 8, nil},
+		{7, 6, nil},
+		{0, 6, []crypto.Hash{}},
+		{6, 6, []crypto.Hash{}},
+		// end verbatim
+	}
+}
+
+// TestConsistency, pkg/merkle/tree_test.go:256-298, run as upstream wrote it.
+// The body is upstream lines 257-297, unchanged; the signature line is ours.
+func testConsistency(t fatalT) {
+	// verbatim pkg/merkle/tree_test.go:257-297
+	hashes := newLeaves(7)
+	h01 := HashInteriorNode(&hashes[0], &hashes[1])
+	h23 := HashInteriorNode(&hashes[2], &hashes[3])
+	h0123 := HashInteriorNode(&h01, &h23)
+	h45 := HashInteriorNode(&hashes[4], &hashes[5])
+	h456 := HashInteriorNode(&h45, &hashes[6])
+
+	tree := NewTree()
+	for _, h := range hashes {
+		if !tree.AddLeafHash(&h) {
+			t.Fatalf("AddLeafHash failed at size %d", tree.Size())
+		}
+	}
+	for _, table := range []struct {
+		m    uint64
+		n    uint64
+		path []crypto.Hash // nil for expected error
+	}{
+		{3, 7, []crypto.Hash{hashes[2], hashes[3], h01, h456}},
+		{4, 7, []crypto.Hash{h456}},
+		{6, 7, []crypto.Hash{h45, hashes[6], h0123}},
+		{6, 8, nil},
+		{7, 6, nil},
+		{0, 6, []crypto.Hash{}},
+		{6, 6, []crypto.Hash{}},
+	} {
+		proof, err := tree.ProveConsistency(table.m, table.n)
+		if table.path == nil {
+			// Expect error
+			if err == nil {
+				t.Errorf("expected error, got consistency path: %x", proof)
+			}
+		} else {
+			if err != nil {
+				t.Errorf("ProveConsistency %d, %d failed: %v", table.m, table.n, err)
+			} else if !slices.Equal(proof, table.path) {
+				t.Errorf("unexpected inclusion path m %d, n %d\n  got: %x\n want: %x\n",
+					table.m, table.n, proof, table.path)
+			}
+		}
+	}
+	// end verbatim
+}
+
+// TestConsistencyValid, pkg/merkle/tree_test.go:300-352, adapted: the body is
+// upstream lines 301-351 in order and unchanged; the two lines ending in
+// "// added" only record the proof that was just checked (they make no rand
+// calls). record gets bitToFlip = hashToFlip = -1 for the unmodified proof,
+// which upstream asserts VerifyConsistency accepts, and the flip indexes for
+// the corrupted copy, which upstream asserts VerifyConsistency rejects. Where
+// upstream skips the corruption (m = 0 with hashToFlip 1, "Any new root is
+// consistent"), nothing is recorded.
+func testConsistencyValid(t fatalT, record func(m, n int, oldRoot, newRoot crypto.Hash, proof []crypto.Hash, bitToFlip, hashToFlip int)) {
+	// verbatim pkg/merkle/tree_test.go:301-351 (plus the two "// added" lines)
+	leaves := newLeaves(100)
+
+	tree := NewTree()
+	// rootHash[n] is the root hash at size n.
+	rootHashes := []crypto.Hash{}
+	rootHashes = append(rootHashes, tree.GetRootHash())
+
+	for _, h := range leaves {
+		if !tree.AddLeafHash(&h) {
+			t.Fatalf("AddLeafHash failed at size %d", tree.Size())
+		}
+		rootHashes = append(rootHashes, tree.GetRootHash())
+	}
+
+	r := rand.New(rand.NewSource(18))
+
+	for m := 0; m < len(rootHashes); m++ {
+		for n := m; n < len(rootHashes); n++ {
+			proof, err := tree.ProveConsistency(uint64(m), uint64(n))
+			if err != nil {
+				t.Fatalf("ProveConsistency %d, %d failed: %v", m, n, err)
+			}
+			oldRoot := rootHashes[m]
+			newRoot := rootHashes[n]
+			if err := VerifyConsistency(
+				uint64(m), uint64(n), &oldRoot, &newRoot, proof); err != nil {
+				t.Errorf("consistency proof not valid, m %d, n %d: %v\n  proof: %x\n",
+					m, n, err, proof)
+			}
+			record(m, n, oldRoot, newRoot, slices.Clone(proof), -1, -1) // added
+			bitToFlip := r.Intn(crypto.HashSize * 8)
+			hashToFlip := r.Intn(len(proof) + 2)
+			switch hashToFlip {
+			case 0:
+				oldRoot[bitToFlip/8] ^= 1 << (bitToFlip % 8)
+			case 1:
+				if m == 0 {
+					// Any new root is consistent.
+					continue
+				}
+				newRoot[bitToFlip/8] ^= 1 << (bitToFlip % 8)
+			default:
+				proof[hashToFlip-2][bitToFlip/8] ^= 1 << (bitToFlip % 8)
+			}
+			if err := VerifyConsistency(
+				uint64(m), uint64(n), &oldRoot, &newRoot, proof); err == nil {
+				t.Errorf("consistency proof should have failed, m %d, n %d: flipped bit %d of hash %d\n",
+					m, n, bitToFlip, hashToFlip)
+			}
+			record(m, n, oldRoot, newRoot, slices.Clone(proof), bitToFlip, hashToFlip) // added
+
+		}
+	}
+	// end verbatim
 }
 
 // TestInclusionValid, pkg/merkle/tree_test.go:120-159, adapted: the body is
@@ -496,18 +635,6 @@ func submitTestMessage(x int) crypto.Hash {
 	copy(m[:], s)
 	return m
 }
-
-// ---------------------------------------------------------------------------
-// pkg/merkle/verify.go
-
-// Fragments of merkle.VerifyInclusion's two refusal messages, "proof input is
-// malformed: index out of range" (pkg/merkle/verify.go:104) and "proof input
-// is malformed: path length %d, should be %d" (line 108). -ours uses them to
-// tell which check refused a proof.
-const (
-	errIndexOutOfRange = "index out of range"
-	errPathLength      = "path length"
-)
 
 // ---------------------------------------------------------------------------
 // doc/tools.md

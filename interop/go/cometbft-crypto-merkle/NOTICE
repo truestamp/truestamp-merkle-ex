@@ -35,8 +35,9 @@ Material in this directory:
                      tests named above, cited by file and line where used,
                      and the refusal texts of crypto/merkle/proof.go:215 and
                      220, quoted in a fixture note
-  ours.go            the refusal texts of crypto/merkle/proof.go:208, 215 and
-                     220, matched to tell which check refused a case
+  ours.go            fragments of the error texts of crypto/merkle/proof.go:158,
+                     167, 208, 215 and 220, matched to tell which check
+                     refused a case
   The fixture file this program writes and confirms
   (vectors/interop/cometbft-crypto-merkle.json) holds values taken from those
   test literals or produced by the upstream module's own functions.

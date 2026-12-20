@@ -1,8 +1,9 @@
 # Copyright (c) 2025-2026 Truestamp, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# Measures building a tree, generating proofs and verifying them. It prints an aligned
-# table with a note on each column; --markdown prints the README's table instead.
+# Measures building a tree, and generating and verifying inclusion and consistency
+# proofs. It prints an aligned table with a note on each column; --markdown prints the
+# README's table instead.
 #
 #     mix run bench/performance.exs                      (task bench)
 #     mix run bench/performance.exs --markdown           (task bench -- --markdown)
@@ -10,27 +11,25 @@
 #
 # Timings are wall clock on one scheduler, and each runs in a fresh process so
 # no run inherits another run's heap. A build time is the median of three
-# builds; proof and verify times are means over up to 10,000 random entries.
+# builds; proof and verify times are means over up to 10,000 random leaves.
 
 defmodule Truestamp.Merkle.PerformanceBench do
   alias Truestamp.Merkle
 
   @default_sizes [1_000, 10_000, 100_000]
-
-  # :erts_debug.size/1 is exact but slows sharply with term size (about 8 s at
-  # 100,000 entries, minutes at a million), so larger trees skip it.
-  @max_measured_memory 100_000
   @proof_samples 10_000
 
   # Column headings, and the width each takes in the aligned table.
   @columns [
-    {"Entries", 9},
+    {"Leaves", 9},
     {"Depth", 5},
     {"Build", 9},
     {"Build rate", 11},
     {"Tree memory", 11},
-    {"Proof", 8},
+    {"Prove", 8},
     {"Verify", 8},
+    {"Prove ext.", 10},
+    {"Verify ext.", 11},
     {"Proof size", 10}
   ]
 
@@ -73,13 +72,14 @@ defmodule Truestamp.Merkle.PerformanceBench do
   defp notes do
     """
 
-      Build        median of three builds of the tree from its entries, in one process
-      Build rate   entries per second at that median
-      Tree memory  the finished tree's heap size, counting a shared term once
-                   (1 KB = 1,024 bytes); "-" above #{format_int(@max_measured_memory)} entries
-      Proof        mean time of proof/2 over up to #{format_int(@proof_samples)} random entries
-      Verify       mean time of verify/4 over the same entries' proofs
-      Proof size   the binary form of the longest of those proofs: 16 bytes, and 32 per node
+      Build        median of three builds of the tree from its leaves, in one process
+      Build rate   leaves per second at that median
+      Tree memory  the finished tree's size on the heap (1 KB = 1,024 bytes)
+      Prove        mean time of inclusion_proof/2 over up to #{format_int(@proof_samples)} random leaves
+      Verify       mean time of verify_inclusion/4 over the same leaves' proofs
+      Prove ext.   mean time of consistency_proof/3 from as many random older sizes
+      Verify ext.  mean time of verify_consistency/4 over those proofs
+      Proof size   the binary form of the longest inclusion proof: 16 bytes, and 32 per node
     """
   end
 
@@ -93,10 +93,10 @@ defmodule Truestamp.Merkle.PerformanceBench do
   # One small round first, so the first measured build does not pay for loading
   # and first-call costs.
   defp warm_up do
-    entries = entries(1_000)
-    tree = Merkle.new(entries)
-    [%{"key" => key, "hash" => hash} | _] = entries
-    true = Merkle.verify(hash, Merkle.proof(tree, key), Merkle.root(tree))
+    leaves = leaves(1_000)
+    tree = Merkle.new(leaves)
+    {:ok, proof} = Merkle.inclusion_proof(tree, 0)
+    true = Merkle.verify_inclusion(hd(leaves), proof, Merkle.tree_head(tree))
   end
 
   defp environment do
@@ -106,70 +106,87 @@ defmodule Truestamp.Merkle.PerformanceBench do
   end
 
   defp row(n) do
-    entries = entries(n)
+    leaves = leaves(n)
 
-    build_us = median(for _ <- 1..3, do: isolated(fn -> time_build(entries) end))
+    build_us = median(for _ <- 1..3, do: isolated(fn -> time_build(leaves) end))
 
-    tree = Merkle.new(entries)
-    root = Merkle.root(tree)
-    sample = Enum.take_random(entries, min(@proof_samples, n))
-    keys = Enum.map(sample, & &1["key"])
+    tree = Merkle.new(leaves)
+    head = Merkle.tree_head(tree)
+    indexes = Enum.take_random(0..(n - 1), min(@proof_samples, n))
 
-    proof_us = isolated(fn -> per_call_us(keys, &Merkle.proof(tree, &1)) end)
-    proofs = Enum.map(sample, &{Merkle.proof(tree, &1["key"]), &1["hash"]})
+    proof_us =
+      isolated(fn -> per_call_us(indexes, &({:ok, _} = Merkle.inclusion_proof(tree, &1))) end)
+
+    leaf = List.to_tuple(leaves)
+    proofs = Enum.map(indexes, &{elem(Merkle.inclusion_proof(tree, &1), 1), elem(leaf, &1)})
 
     verify_us =
       isolated(fn ->
-        per_call_us(proofs, fn {proof, hash} -> true = Merkle.verify(hash, proof, root) end)
+        per_call_us(proofs, fn {proof, data} ->
+          true = Merkle.verify_inclusion(data, proof, head)
+        end)
       end)
 
-    {longest, _} = Enum.max_by(proofs, fn {proof, _} -> length(proof.path) end)
+    olds = Enum.map(indexes, &(&1 + 1))
+
+    prove_ext_us =
+      isolated(fn -> per_call_us(olds, &({:ok, _} = Merkle.consistency_proof(tree, &1, n))) end)
+
+    consistency =
+      for old <- olds do
+        {:ok, old_root} = Merkle.root(tree, old)
+        {:ok, proof} = Merkle.consistency_proof(tree, old, n)
+        {{old, old_root}, proof}
+      end
+
+    verify_ext_us =
+      isolated(fn ->
+        per_call_us(consistency, fn {old_head, proof} ->
+          true = Merkle.verify_consistency(old_head, proof, head)
+        end)
+      end)
+
+    # Leaf 0's path is as long as any: ceil(log2(n)) nodes.
+    {:ok, longest} = Merkle.inclusion_proof(tree, 0)
 
     [
       format_int(n),
-      Integer.to_string(depth(tree, entries)),
+      Integer.to_string(length(longest.inclusion_path)),
       format_ms(build_us),
       format_int(round(n / (build_us / 1_000_000))) <> "/s",
-      tree_memory(tree, n),
+      tree_memory(tree),
       format_us(proof_us),
       format_us(verify_us),
-      "#{byte_size(Merkle.proof_to_binary(longest))} B"
+      format_us(prove_ext_us),
+      format_us(verify_ext_us),
+      "#{byte_size(Merkle.inclusion_proof_to_binary(longest))} B"
     ]
   end
 
-  # Keys are fixed width so byte order equals numeric order; digests are the
-  # SHA-256 of the entry number.
-  defp entries(n) do
-    for i <- 1..n do
-      %{
-        "key" => "e" <> String.pad_leading(Integer.to_string(i), 9, "0"),
-        "hash" => Base.encode16(:crypto.hash(:sha256, <<i::64>>), case: :lower)
-      }
-    end
-  end
+  # Leaf i is the SHA-256 of the leaf number: 32 bytes, as a block's entries are.
+  defp leaves(n), do: for(i <- 1..n, do: :crypto.hash(:sha256, <<i::64>>))
 
-  # The first entry's path is the longest in the tree, one node per level.
-  defp depth(tree, [%{"key" => first} | _]), do: length(Merkle.proof(tree, first).path)
-
-  defp time_build(entries) do
-    {us, _tree} = :timer.tc(fn -> Merkle.new(entries) end)
+  defp time_build(leaves) do
+    {us, _tree} = :timer.tc(fn -> Merkle.new(leaves) end)
     us
   end
 
   defp median(values), do: values |> Enum.sort() |> Enum.at(div(length(values), 2))
 
-  # The finished tree's heap size, counting a term the tree shares only once.
-  defp tree_memory(tree, n) when n <= @max_measured_memory do
-    bytes = :erts_debug.size(tree) * :erlang.system_info(:wordsize)
+  # The finished tree's size on the heap. flat_size/1 counts its one shared term, the
+  # root, twice (32 bytes), and runs in linear time where size/1 slows sharply.
+  defp tree_memory(tree) do
+    bytes = :erts_debug.flat_size(tree) * :erlang.system_info(:wordsize)
 
     if bytes >= 1_048_576,
       do: "#{Float.round(bytes / 1_048_576, 1)} MB",
       else: "#{Float.round(bytes / 1024, 1)} KB"
   end
 
-  defp tree_memory(_tree, _n), do: "-"
-
+  # One untimed pass first, so the timing leaves out copying the tree into the fresh
+  # process and that heap's first garbage collections.
   defp per_call_us(inputs, fun) do
+    Enum.each(inputs, fun)
     {us, _} = :timer.tc(fn -> Enum.each(inputs, fun) end)
     us / length(inputs)
   end

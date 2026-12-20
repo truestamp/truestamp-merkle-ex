@@ -258,7 +258,7 @@ func (b *builder) conformance() conformanceResult {
 				p = append(p, n)
 			}
 			leaf := h.HashLeaf(body)
-			b.expect(bytes.Equal(leaf, refLeaf(body)), "sigstore-conformance %s: leaf hash disagrees with the RFC reference", dir)
+			b.expect(bytes.Equal(leaf, ref.Leaf(body)), "sigstore-conformance %s: leaf hash disagrees with the RFC reference", dir)
 			if u, ok := bodyIndex[string(body)]; ok {
 				u.dirs = append(u.dirs, dir)
 			} else {

@@ -1,21 +1,25 @@
 // Copyright (c) 2025-2026 Truestamp, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Contains code and literals copied from github.com/transparency-dev/merkle@v0.0.2
-// (Apache-2.0, Copyright Google LLC): testonly/constants.go,
-// rfc6962/rfc6962_test.go, proof/verify_test.go, testonly/reference_test.go,
-// compact/range_test.go, proof/proof_test.go and testonly/tree_test.go, at the
+// Contains code and literals copied from github.com/transparency-dev/merkle
+// (Apache-2.0, Copyright Google LLC) at v0.0.3-0.20261202192759-29b90f24a06d,
+// the version under test: testonly/constants.go, rfc6962/rfc6962_test.go,
+// testonly/reference_test.go, compact/range_test.go, proof/proof_test.go and
+// testonly/tree_test.go; and at v0.0.2: proof/verify_test.go, whose literal
+// tables the later version replaced with its testdata/ JSON files. Each at the
 // line ranges named below. The upstream license is vendored as
 // LICENSE-transparency-dev-merkle; see NOTICE.
 
 package main
 
-// Verbatim copies of the fixture literals and fixture-generating logic from
-// github.com/transparency-dev/merkle@v0.0.2 (Apache-2.0). The exported
-// testonly functions are also importable, but the _test.go literals are not,
-// so every table below is copied character for character from the named file
-// and line range, then checked against the implementation's exported
-// functions by check.go.
+// Verbatim copies of the fixture literals and fixture-generating logic of
+// github.com/transparency-dev/merkle (Apache-2.0). Unless a section says
+// otherwise, the version is the one under test,
+// v0.0.3-0.20261202192759-29b90f24a06d ("the pin"). The exported testonly
+// functions are also importable, but the _test.go literals are not, so every
+// table below is copied character for character from the named file and line
+// range, then checked against the implementation's exported functions by
+// check.go.
 
 import (
 	"encoding/hex"
@@ -28,7 +32,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// testonly/constants.go (v0.0.2)
+// testonly/constants.go (the pin; unchanged since v0.0.2)
 // ---------------------------------------------------------------------------
 
 // LeafInputs is testonly/constants.go:21-33.
@@ -99,7 +103,8 @@ func hd(b string) []byte {
 }
 
 // ---------------------------------------------------------------------------
-// rfc6962/rfc6962_test.go (v0.0.2), TestRFC6962Hasher, lines 26-59.
+// rfc6962/rfc6962_test.go (the pin; these lines unchanged since v0.0.2),
+// TestRFC6962Hasher, lines 23-70.
 // The inputs are the arguments the test passes to the hasher; the wants are
 // the literal strings.
 // ---------------------------------------------------------------------------
@@ -125,7 +130,11 @@ var rfc6962TestVectors = []rfcHasherVector{
 }
 
 // ---------------------------------------------------------------------------
-// proof/verify_test.go (v0.0.2)
+// proof/verify_test.go (v0.0.2). The pin's proof/verify_test.go no longer has
+// these tables: its TestVerifyInclusionProbes and TestVerifyConsistencyProbes
+// (lines 81-131 and 185-235) read the same cases, materialized, from
+// testdata/inclusion and testdata/consistency. check.go matches the two one
+// for one.
 // ---------------------------------------------------------------------------
 
 // proof/verify_test.go:28-32
@@ -135,8 +144,14 @@ type inclusionProofTestVector struct {
 	proof [][]byte
 }
 
-// proof/verify_test.go:40-66, 91-111 (consistencyProofs at 68-89 are not
-// copied: consistency proofs are out of scope).
+// proof/verify_test.go:34-38
+type consistencyTestVector struct {
+	size1 uint64
+	size2 uint64
+	proof [][]byte
+}
+
+// proof/verify_test.go:40-111 (without hasher, line 41).
 var (
 	sha256SomeHash      = dh("abacaba000000000000000000000000000000000000000000060061e00123456", 32)
 	sha256EmptyTreeHash = dh("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 32)
@@ -161,6 +176,29 @@ var (
 			dh("6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d", 32),
 			dh("5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e", 32),
 			dh("bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b", 32),
+		}},
+	}
+
+	consistencyProofs = []consistencyTestVector{
+		{1, 1, nil},
+		{1, 8, [][]byte{
+			dh("96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7", 32),
+			dh("5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e", 32),
+			dh("6b47aaf29ee3c2af9af889bc1fb9254dabd31177f16232dd6aab035ca39bf6e4", 32),
+		}},
+		{6, 8, [][]byte{
+			dh("0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a", 32),
+			dh("ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0", 32),
+			dh("d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7", 32),
+		}},
+		{2, 5, [][]byte{
+			dh("5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e", 32),
+			dh("bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b", 32),
+		}},
+		{6, 7, [][]byte{
+			dh("0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a", 32),
+			dh("b08693ec2e721597130641e8211e7eedccb4c26413963eee6c1e2ed16ffb1a5f", 32),
+			dh("d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7", 32),
 		}},
 	}
 
@@ -194,6 +232,17 @@ type inclusionProbe struct {
 	root      []byte
 	leafHash  []byte
 	proof     [][]byte
+
+	desc string
+}
+
+// consistencyProbe is proof/verify_test.go:125-134.
+type consistencyProbe struct {
+	size1 uint64
+	size2 uint64
+	root1 []byte
+	root2 []byte
+	proof [][]byte
 
 	desc string
 }
@@ -241,6 +290,51 @@ func corruptInclusionProof(leafIndex, treeSize uint64, proof [][]byte, root, lea
 	return ret
 }
 
+// corruptConsistencyProof is proof/verify_test.go:178-220, verbatim.
+func corruptConsistencyProof(size1, size2 uint64, root1, root2 []byte, proof [][]byte) []consistencyProbe {
+	ln := len(proof)
+	ret := []consistencyProbe{
+		// Wrong size1.
+		{size1 - 1, size2, root1, root2, proof, "size1 - 1"},
+		{size1 + 1, size2, root1, root2, proof, "size1 + 1"},
+		{size1 ^ 2, size2, root1, root2, proof, "size1 ^ 2"},
+		// Wrong tree height.
+		{size1, size2 * 2, root1, root2, proof, "size2 * 2"},
+		{size1, size2 / 2, root1, root2, proof, "size2 / 2"},
+		// Wrong root.
+		{size1, size2, []byte("WrongRoot"), root2, proof, "wrong root1"},
+		{size1, size2, root1, []byte("WrongRoot"), proof, "wrong root2"},
+		{size1, size2, root2, root1, proof, "swapped roots"},
+		// Empty proof.
+		{size1, size2, root1, root2, [][]byte{}, "empty proof"},
+		// Add garbage at the end.
+		{size1, size2, root1, root2, extend(proof, []byte{}), "trailing garbage"},
+		{size1, size2, root1, root2, extend(proof, root1), "trailing root1"},
+		{size1, size2, root1, root2, extend(proof, root2), "trailing root2"},
+		// Add garbage at the front.
+		{size1, size2, root1, root2, prepend(proof, []byte{}), "preceding garbage"},
+		{size1, size2, root1, root2, prepend(proof, root1), "preceding root1"},
+		{size1, size2, root1, root2, prepend(proof, root2), "preceding root2"},
+		{size1, size2, root1, root2, prepend(proof, proof[0]), "preceding proof[0]"},
+	}
+
+	// Remove a node from the end.
+	if ln > 0 {
+		ret = append(ret, consistencyProbe{size1, size2, root1, root2, proof[:ln-1], "truncated proof"})
+	}
+
+	// Modify single bit in an element of the proof.
+	for i := 0; i < ln; i++ {
+		wrongProof := prepend(proof)                          // Copy the proof slice.
+		wrongProof[i] = append([]byte(nil), wrongProof[i]...) // But also the modified data.
+		wrongProof[i][0] ^= 16                                // Flip the bit.
+		desc := fmt.Sprintf("modified proof[%d] bit 4", i)
+		ret = append(ret, consistencyProbe{size1, size2, root1, root2, wrongProof, desc})
+	}
+
+	return ret
+}
+
 // singleEntryCases reproduces the table of TestVerifyInclusionSingleEntry,
 // proof/verify_test.go:272-297. The test calls
 // VerifyInclusion(hasher, 0, 1, tc.leaf, proof, tc.root) with an empty proof.
@@ -274,6 +368,46 @@ var verifyInclusionProbes = []struct {
 	index, size uint64
 }{{0, 0}, {0, 1}, {1, 0}, {2, 1}}
 
+// verifyConsistencyTests is the table of TestVerifyConsistency,
+// proof/verify_test.go:331-361. The test runs verifierConsistencyCheck (lines
+// 248-270) on each row: VerifyConsistency, and when that passes and the
+// proof is not empty, every corruptConsistencyProof probe refused. No row with
+// wantErr false has a non-empty proof, so only the first call matters here.
+type verifyConsistencyTest struct {
+	size1, size2 uint64
+	root1, root2 []byte
+	proof        [][]byte
+	wantErr      bool
+}
+
+func verifyConsistencyTests() []verifyConsistencyTest {
+	root1 := []byte("don't care 1")
+	root2 := []byte("don't care 2")
+	proof1 := [][]byte{}
+	proof2 := [][]byte{sha256EmptyTreeHash}
+
+	return []verifyConsistencyTest{
+		{0, 0, root1, root2, proof1, true},
+		{1, 1, root1, root2, proof1, true},
+		// Sizes that are always consistent.
+		{0, 0, root1, root1, proof1, false},
+		{0, 1, root1, root2, proof1, false},
+		{1, 1, root2, root2, proof1, false},
+		// Time travel to the past.
+		{1, 0, root1, root2, proof1, true},
+		{2, 1, root1, root2, proof1, true},
+		// Empty proof.
+		{1, 2, root1, root2, proof1, true},
+		// Roots don't match.
+		{0, 0, sha256EmptyTreeHash, root2, proof1, true},
+		{1, 1, sha256EmptyTreeHash, root2, proof1, true},
+		// Roots match but the proof is not empty.
+		{0, 0, sha256EmptyTreeHash, sha256EmptyTreeHash, proof2, true},
+		{0, 1, sha256EmptyTreeHash, sha256EmptyTreeHash, proof2, true},
+		{1, 1, sha256EmptyTreeHash, sha256EmptyTreeHash, proof2, true},
+	}
+}
+
 // extend is proof/verify_test.go:384-389.
 func extend(proof [][]byte, hashes ...[]byte) [][]byte {
 	res := make([][]byte, len(proof), len(proof)+len(hashes))
@@ -299,7 +433,7 @@ func dh(h string, expLen int) []byte {
 }
 
 // ---------------------------------------------------------------------------
-// testonly/reference_test.go (v0.0.2)
+// testonly/reference_test.go (the pin)
 // ---------------------------------------------------------------------------
 
 // refRootHash is testonly/reference_test.go:36-47, verbatim.
@@ -333,7 +467,42 @@ func refInclusionProof(entries [][]byte, index uint64, hasher merkle.LogHasher) 
 		refRootHash(entries[:split], hasher))
 }
 
-// downToPowerOfTwo is testonly/reference_test.go:105-111, verbatim.
+// refConsistencyProof is testonly/reference_test.go:71-103, verbatim.
+func refConsistencyProof(entries [][]byte, size2, size1 uint64, hasher merkle.LogHasher, haveRoot1 bool) [][]byte {
+	if size1 == 0 || size1 > size2 {
+		return nil
+	}
+	// Consistency proof for two equal sizes is empty.
+	if size1 == size2 {
+		// Record the hash of this subtree if it's not the root for which the proof
+		// was originally requested (which happens when size1 is a power of 2).
+		if !haveRoot1 {
+			return [][]byte{refRootHash(entries[:size1], hasher)}
+		}
+		return nil
+	}
+
+	// At this point: 0 < size1 < size2.
+	split := downToPowerOfTwo(size2)
+	if size1 <= split {
+		// Root of size1 is in the left subtree of size2. Prove that the left
+		// subtrees are consistent, and record the hash of the right subtree (only
+		// present in size2).
+		return append(
+			refConsistencyProof(entries[:split], split, size1, hasher, haveRoot1),
+			refRootHash(entries[split:], hasher))
+	}
+
+	// Root of size1 is at the same level as size2 root. Prove that the right
+	// subtrees are consistent. The right subtree doesn't contain the root of
+	// size1, so set haveRoot1 = false. Record the hash of the left subtree
+	// (equal in both trees).
+	return append(
+		refConsistencyProof(entries[split:], size2-split, size1-split, hasher, false),
+		refRootHash(entries[:split], hasher))
+}
+
+// downToPowerOfTwo is testonly/reference_test.go:174-179, verbatim.
 func downToPowerOfTwo(x uint64) uint64 {
 	if x < 2 {
 		panic("downToPowerOfTwo requires value >= 2")
@@ -342,8 +511,8 @@ func downToPowerOfTwo(x uint64) uint64 {
 }
 
 // refInclusionProofVectors is the table of TestRefInclusionProof,
-// testonly/reference_test.go:124-154. The test builds each expected path
-// with refInclusionProof(LeafInputs()[:size], index, ...) (line 157).
+// testonly/reference_test.go:192-222. The test builds each expected path
+// with refInclusionProof(LeafInputs()[:size], index, ...) (line 225).
 var refInclusionProofVectors = []struct {
 	index uint64
 	size  uint64
@@ -376,11 +545,39 @@ var refInclusionProofVectors = []struct {
 	}},
 }
 
+// refConsistencyProofVectors is the table of TestRefConsistencyProof,
+// testonly/reference_test.go:234-254. The test builds each expected path with
+// refConsistencyProof(LeafInputs()[:size2], size2, size1, ..., true) (line
+// 257). All four are also verify_test.go consistencyProofs (the published
+// testdata/consistency happy paths), so they add no case to the fixture;
+// check.go reruns the test.
+var refConsistencyProofVectors = []struct {
+	size1 uint64
+	size2 uint64
+	want  [][]byte
+}{
+	{size1: 1, size2: 1, want: nil},
+	{size1: 1, size2: 8, want: [][]byte{
+		hd("96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"),
+		hd("5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e"),
+		hd("6b47aaf29ee3c2af9af889bc1fb9254dabd31177f16232dd6aab035ca39bf6e4"),
+	}},
+	{size1: 2, size2: 5, want: [][]byte{
+		hd("5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e"),
+		hd("bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b"),
+	}},
+	{size1: 6, size2: 8, want: [][]byte{
+		hd("0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a"),
+		hd("ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0"),
+		hd("d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"),
+	}},
+}
+
 // ---------------------------------------------------------------------------
-// compact/range_test.go (v0.0.2), TestGetRootHashGolden, lines 411-469.
-// Hashes are standard base64, as upstream writes them. Leaf i's data is
-// []byte{byte(i & 0xff), byte((i >> 8) & 0xff)} (line 472), hashed with
-// rfc6962 HashLeaf (hashLeaf, lines 596-598). The fixture states it as
+// compact/range_test.go (the pin), TestGetRootHashGolden, lines 413-497, its
+// table at 420-470. Hashes are standard base64, as upstream writes them. Leaf
+// i's data is []byte{byte(i & 0xff), byte((i >> 8) & 0xff)} (line 474),
+// hashed with rfc6962 HashLeaf (hashLeaf, lines 665-667). The fixture states it as
 // leaf_data_rule "u16le" (2 bytes little-endian), which build.go and
 // check.go compare with goldenLeafData for every leaf.
 // ---------------------------------------------------------------------------
@@ -443,26 +640,28 @@ var getRootHashGolden = []struct {
 	{size: 65535, wantRoot: "iPuVYJhP6SEE4gUFp8qbafd2rYv9YTCDYqAxCj8HdLM="},
 }
 
-// goldenLeafData is the leaf data scheme of compact/range_test.go:472.
+// goldenLeafData is the leaf data scheme of compact/range_test.go:474.
 func goldenLeafData(i int) []byte {
 	return []byte{byte(i & 0xff), byte((i >> 8) & 0xff)}
 }
 
 // ---------------------------------------------------------------------------
-// proof/proof_test.go (v0.0.2), TestInclusion, lines 47-131.
-// The table at lines 55-113 is copied character for character, with one
-// substitution: upstream builds proof.Nodes, whose begin and end fields are
-// unexported and cannot be set outside package proof, so the copy builds the
-// local type inclusionShape (same fields: IDs, begin, end) instead of Nodes,
-// through the same id/nodes/rehash closures (lines 48-54). Upstream asserts
-// proof.Inclusion(index, size) returns an error for the wantErr rows and
-// exactly these IDs, begin and end otherwise (lines 114-129, the ephemeral
-// node ID is ignored there); check.go reruns that assertion. The IDs are
-// node coordinates only, no hashes: build.go materializes them over
-// genEntries leaf data.
+// proof/proof_test.go (the pin; TestInclusion unchanged since v0.0.2),
+// TestInclusion, lines 47-131, and TestConsistency, lines 327-413.
+// The tables (lines 55-113 and 335-395) are copied character for character,
+// with one substitution: upstream builds proof.Nodes, whose begin and end
+// fields are unexported and cannot be set outside package proof, so the copy
+// builds the local type nodesShape (same fields: IDs, begin, end) instead of
+// Nodes, through the same id/nodes/rehash closures (lines 48-54 and 328-334).
+// Upstream asserts that proof.Inclusion(index, size) and
+// proof.Consistency(size1, size2) return an error for the wantErr rows and
+// exactly these IDs, begin and end otherwise (lines 114-129 and 396-411; the
+// ephemeral node ID is ignored there); check.go reruns those assertions. The
+// IDs are node coordinates only, no hashes: build.go materializes them over
+// genEntries leaf data, and gives them as the cases' subtrees.
 // ---------------------------------------------------------------------------
 
-type inclusionShape struct {
+type nodesShape struct {
 	IDs        []compact.NodeID
 	begin, end int
 }
@@ -470,17 +669,17 @@ type inclusionShape struct {
 type proofInclusionCase struct {
 	size    uint64 // The requested past tree size.
 	index   uint64 // Leaf index in the requested tree.
-	want    inclusionShape
+	want    nodesShape
 	wantErr bool
 }
 
 func proofTestInclusionCases() []proofInclusionCase {
 	id := compact.NewNodeID
-	nodes := func(ids ...compact.NodeID) inclusionShape {
-		return inclusionShape{IDs: ids}
+	nodes := func(ids ...compact.NodeID) nodesShape {
+		return nodesShape{IDs: ids}
 	}
-	rehash := func(begin, end int, ids ...compact.NodeID) inclusionShape {
-		return inclusionShape{IDs: ids, begin: begin, end: end}
+	rehash := func(begin, end int, ids ...compact.NodeID) nodesShape {
+		return nodesShape{IDs: ids, begin: begin, end: end}
 	}
 	return []proofInclusionCase{
 		// Errors.
@@ -491,7 +690,7 @@ func proofTestInclusionCases() []proofInclusionCase {
 		{size: 7, index: 8, wantErr: true},
 
 		// Small trees.
-		{size: 1, index: 0, want: inclusionShape{IDs: []compact.NodeID{}}},
+		{size: 1, index: 0, want: nodesShape{IDs: []compact.NodeID{}}},
 		{size: 2, index: 0, want: nodes(id(0, 1))},                  // b
 		{size: 2, index: 1, want: nodes(id(0, 0))},                  // a
 		{size: 3, index: 1, want: rehash(1, 2, id(0, 0), id(0, 2))}, // a c
@@ -538,12 +737,85 @@ func proofTestInclusionCases() []proofInclusionCase {
 	}
 }
 
+type proofConsistencyCase struct {
+	size1   uint64 // The smaller of the two tree sizes.
+	size2   uint64 // The bigger of the two tree sizes.
+	want    nodesShape
+	wantErr bool
+}
+
+func proofTestConsistencyCases() []proofConsistencyCase {
+	id := compact.NewNodeID
+	nodes := func(ids ...compact.NodeID) nodesShape {
+		return nodesShape{IDs: ids}
+	}
+	rehash := func(begin, end int, ids ...compact.NodeID) nodesShape {
+		return nodesShape{IDs: ids, begin: begin, end: end}
+	}
+	return []proofConsistencyCase{
+		// Errors.
+		{size1: 5, size2: 0, wantErr: true},
+		{size1: 9, size2: 8, wantErr: true},
+		{size1: 0, size2: 5, wantErr: true},
+		{size1: 0, size2: 0, wantErr: true},
+
+		{size1: 1, size2: 2, want: nodes(id(0, 1))},                            // b
+		{size1: 1, size2: 4, want: nodes(id(0, 1), id(1, 1))},                  // b h
+		{size1: 1, size2: 6, want: rehash(2, 3, id(0, 1), id(1, 1), id(1, 2))}, // b h i
+		{size1: 2, size2: 3, want: rehash(0, 1, id(0, 2))},                     // c
+		{size1: 2, size2: 8, want: nodes(id(1, 1), id(2, 1))},                  // h l
+		{size1: 3, size2: 7, want: rehash(3, 5, // l=hash(i,j)
+			id(0, 2), id(0, 3), id(1, 0), id(0, 6), id(1, 2))}, // c d g j i
+		{size1: 4, size2: 7, want: rehash(0, 2, // l=hash(i,j)
+			id(0, 6), id(1, 2))}, // j i
+		{size1: 5, size2: 7, want: rehash(2, 3,
+			id(0, 4), id(0, 5), id(0, 6), id(2, 0))}, // e f j k
+		{size1: 6, size2: 7, want: rehash(1, 2,
+			id(1, 2), id(0, 6), id(2, 0))}, // i j k
+		{size1: 7, size2: 8, want: nodes(
+			id(0, 6), id(0, 7), id(1, 2), id(2, 0))}, // j leaf#7 i k
+
+		// Same tree size.
+		{size1: 1, size2: 1, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 2, size2: 2, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 3, size2: 3, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 4, size2: 4, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 5, size2: 5, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 7, size2: 7, want: nodesShape{IDs: []compact.NodeID{}}},
+		{size1: 8, size2: 8, want: nodesShape{IDs: []compact.NodeID{}}},
+
+		// Smaller trees within a bigger stored tree.
+		{size1: 2, size2: 4, want: nodes(id(1, 1))}, // h
+		{size1: 3, size2: 5, want: rehash(3, 4,
+			id(0, 2), id(0, 3), id(1, 0), id(0, 4))}, // c d g e
+		{size1: 3, size2: 6, want: rehash(3, 4,
+			id(0, 2), id(0, 3), id(1, 0), id(1, 2))}, // c d g i
+		{size1: 4, size2: 6, want: rehash(0, 1, id(1, 2))}, // i
+		{size1: 1, size2: 7, want: rehash(2, 4, // l=hash(i,j)
+			id(0, 1), id(1, 1), id(0, 6), id(1, 2))}, // b h j i
+
+		// Some rehashes in the middle of the returned list.
+		{size1: 10, size2: 15, want: rehash(2, 4,
+			id(1, 4), id(1, 5), id(0, 14), id(1, 6), id(3, 0))},
+		{size1: 24, size2: 31, want: rehash(1, 4,
+			id(3, 2),
+			id(0, 30), id(1, 14), id(2, 6),
+			id(4, 0),
+		)},
+		{size1: 81, size2: 95, want: rehash(4, 7,
+			id(0, 80), id(0, 81), id(1, 41), id(2, 21),
+			id(0, 94), id(1, 46), id(2, 22),
+			id(4, 4), id(6, 0),
+		)},
+	}
+}
+
 // ---------------------------------------------------------------------------
-// testonly/tree_test.go (v0.0.2)
+// testonly/tree_test.go (the pin)
 // ---------------------------------------------------------------------------
 
-// genEntries is testonly/tree_test.go:196-203, verbatim. Used only for the
-// "generated:" cases.
+// genEntries is testonly/tree_test.go:268-275, verbatim. Used for the
+// "generated:" cases and to materialize the proof_test.go shapes.
 func genEntries(size uint64) [][]byte {
 	entries := make([][]byte, size)
 	for i := range entries {

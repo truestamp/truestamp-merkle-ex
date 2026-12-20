@@ -23,6 +23,7 @@ import (
 	"github.com/transparency-dev/merkle/compact"
 	"github.com/transparency-dev/merkle/proof"
 	"github.com/transparency-dev/merkle/rfc6962"
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
 const (
@@ -31,6 +32,17 @@ const (
 	license        = "Apache-2.0"
 	genPrefix      = "generated: "
 )
+
+// linked are the Go modules the fixture names, at the versions it names: in version,
+// and transparency-dev/formats in its sources. The program must be built with exactly
+// these.
+var linked = []struct{ path, version string }{
+	{"github.com/transparency-dev/tessera", "v1.0.4"},
+	{"github.com/transparency-dev/serverless-log", "v0.0.0-20260922103222-068d1cc47e5e"},
+	{"github.com/cosmos/ics23/go", "v0.11.0"},
+	{"github.com/transparency-dev/merkle", "v0.0.2"},
+	{"github.com/transparency-dev/formats", "v0.1.1"},
+}
 
 type builder struct {
 	f                     *Fixture
@@ -109,7 +121,7 @@ func tdmRoot(lh [][]byte) []byte {
 // the RFC 9162 section 2.1.3.2 reference's.
 func verdicts(leaf []byte, m, n uint64, path [][]byte, root []byte) (tdm, rfc bool) {
 	tdm = proof.VerifyInclusion(rfc6962.DefaultHasher, m, n, leaf, path, root) == nil
-	rfc = refVerify(leaf, m, n, path, root)
+	rfc = ref.VerifyInclusion(leaf, m, n, path, root)
 	return
 }
 
@@ -156,7 +168,7 @@ func (b *builder) generate() {
 		}
 		inc := pc.inc
 		trunc := pc.path[:len(pc.path)-1]
-		r, _, ok := refRun(pc.leaf, inc.LeafIndex, inc.TreeSize, trunc)
+		r, _, ok := ref.InclusionFold(pc.leaf, inc.LeafIndex, inc.TreeSize, trunc)
 		if !ok {
 			b.fail("generation: truncated chain failed for %s", inc.Name)
 			continue
@@ -328,7 +340,7 @@ func buildBytes() ([]byte, *builder) {
 	if len(b.errs) > 0 {
 		return nil, b
 	}
-	out := canonical(f)
+	out := ours.Encode(f)
 	if bytes.Contains(out, []byte(emDash)) {
 		b.fail("the fixture contains an em dash")
 		return nil, b

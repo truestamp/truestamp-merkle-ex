@@ -112,7 +112,7 @@ func (b *builder) golden() goldenResult {
 		b.expect(len(ht.Nodes) == p, "tessera hash tile 0/000.p/%d has %d hashes", p, len(ht.Nodes))
 		for i := 0; i < p && i < len(ht.Nodes); i++ {
 			b.expect(bytes.Equal(ht.Nodes[i], rfc6962.DefaultHasher.HashLeaf(g.leaves[i])), "tessera tile 0/000.p/%d hash %d is not HashLeaf(%q)", p, i, g.leaves[i])
-			b.expect(bytes.Equal(ht.Nodes[i], refLeaf(g.leaves[i])), "tessera tile 0/000.p/%d hash %d is not the RFC leaf hash of %q", p, i, g.leaves[i])
+			b.expect(bytes.Equal(ht.Nodes[i], ref.Leaf(g.leaves[i])), "tessera tile 0/000.p/%d hash %d is not the RFC leaf hash of %q", p, i, g.leaves[i])
 		}
 		if p == n {
 			g.leafHashes = ht.Nodes
@@ -184,7 +184,7 @@ func (b *builder) golden() goldenResult {
 				}
 				l, r := node(level-1, 2*idx), node(level-1, 2*idx+1)
 				b.expect(bytes.Equal(h, rfc6962.DefaultHasher.HashChildren(l, r)), "serverless-log tile 00.%02x node (level %d, index %d) is not HashChildren of its children", p, level, idx)
-				b.expect(bytes.Equal(h, refNode(l, r)), "serverless-log tile 00.%02x node (level %d, index %d) is not the RFC node hash", p, level, idx)
+				b.expect(bytes.Equal(h, ref.Node(l, r)), "serverless-log tile 00.%02x node (level %d, index %d) is not the RFC node hash", p, level, idx)
 			}
 		}
 		if p == n {
@@ -229,7 +229,7 @@ func (b *builder) golden() goldenResult {
 		b.expect(cpT.Size == uint64(size) && cpS.Size == uint64(size), "checkpoint.%d sizes %d and %d", size, cpT.Size, cpS.Size)
 		b.expect(bytes.Equal(cpT.Hash, cpS.Hash), "checkpoint.%d: tessera and serverless-log roots differ", size)
 		b.expect(bytes.Equal(cpT.Hash, tdmRoot(g.leafHashes[:size])), "checkpoint.%d root is not the transparency-dev/merkle root of the first %d leaves", size, size)
-		b.expect(bytes.Equal(cpT.Hash, refMTH(g.leafHashes[:size])), "checkpoint.%d root is not the RFC 9162 MTH of the first %d leaves", size, size)
+		b.expect(bytes.Equal(cpT.Hash, ref.MTH(g.leafHashes[:size])), "checkpoint.%d root is not the RFC 9162 MTH of the first %d leaves", size, size)
 		g.roots[size] = cpT.Hash
 	}
 	b.expect(bytes.Equal(readVendored(tesseraLogDir+"/checkpoint"), readVendored(tesseraLogDir+"/checkpoint.15")), "tessera checkpoint is not checkpoint.15")

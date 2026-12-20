@@ -204,7 +204,7 @@ func (b *builder) sigstore() {
 		}
 		b.expect(cpSize == size && bytes.Equal(cpRoot, root), "sigstore-go %s: signed checkpoint (%d, %s) is not the proof's (%d, %s)", src.bundle, cpSize, hx(cpRoot), size, hx(root))
 		leaf := rfc6962.DefaultHasher.HashLeaf(body)
-		b.expect(bytes.Equal(leaf, refLeaf(body)), "sigstore-go %s leaf hash disagrees with the RFC reference", src.bundle)
+		b.expect(bytes.Equal(leaf, ref.Leaf(body)), "sigstore-go %s leaf hash disagrees with the RFC reference", src.bundle)
 
 		b.f.HashChecks = append(b.f.HashChecks, HashCheck{
 			Name:     fmt.Sprintf("sigstore-go v1.3.0 pkg/testing/data/bundles/%s tlogEntries[0].canonicalizedBody (%s %s Rekor entry, %d bytes, base64-decoded); hash computed with rfc6962 HashLeaf", src.bundle, e.KindVersion.Kind, e.KindVersion.Version, len(body)),

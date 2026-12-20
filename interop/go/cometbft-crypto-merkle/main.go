@@ -13,27 +13,12 @@
 
 // Command cometbft-crypto-merkle builds and confirms the fixture file of
 // published Merkle known answers for github.com/cometbft/cometbft/crypto/merkle
-// v1.0.1, and optionally checks the truestamp_merkle library's own vectors with
-// the same implementation. In the truestamp_merkle repository the program lives
-// at interop/go/cometbft-crypto-merkle/ and its fixture at
-// vectors/interop/cometbft-crypto-merkle.json. From the program directory:
-//
-//	go run . -fixtures ../../../vectors/interop/cometbft-crypto-merkle.json
-//	go run . -fixtures ../../../vectors/interop/cometbft-crypto-merkle.json -write
-//	go run . -fixtures ../../../vectors/interop/cometbft-crypto-merkle.json -ours ../../../vectors/merkle.json
-//
-// -fixtures is required; -ours, when given, must name a file; -write
-// regenerates the fixture file, then confirms it. Success prints one line
-// "OK fixtures github.com/cometbft/cometbft/crypto/merkle@v1.0.1: <counts>"
-// and, with -ours, a second line
-// "OK ours github.com/cometbft/cometbft/crypto/merkle@v1.0.1: <counts>". Each
-// problem prints one line beginning "FAIL fixtures " or "FAIL ours " instead of
-// the OK line concerned, and the exit status is 1. A bad command line (unknown
-// flag, missing or empty value, positional argument) prints one line
-// "FAIL usage: <reason>" and exits 1; -h prints the usage to stderr and exits
-// 0. Nothing is read except the -fixtures and -ours paths (dependencies come
-// from the Go module cache at build time), and only -write writes, to the
-// -fixtures path.
+// v1.0.1, and with -ours checks the truestamp_merkle library's own vectors with
+// the same implementation (ours.go). In the truestamp_merkle repository the
+// program lives at interop/go/cometbft-crypto-merkle/ and its fixture at
+// vectors/interop/cometbft-crypto-merkle.json. Its command line and result
+// lines are ours.Main's. Nothing is read except the -fixtures and -ours paths
+// (dependencies come from the Go module cache at build time).
 //
 // Confirmation of the fixture file has two halves, both must pass:
 //  1. Regeneration: every upstream literal (upstream.go and upstream_extra.go,
@@ -50,12 +35,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -65,6 +46,7 @@ import (
 	"github.com/cometbft/cometbft/crypto/merkle"
 	sm "github.com/cometbft/cometbft/state"
 	"github.com/cometbft/cometbft/types"
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 )
 
 const (
@@ -73,6 +55,15 @@ const (
 	modLicense      = "Apache-2.0"
 	maxFixtureBytes = 1_500_000 // size budget for the fixture file
 )
+
+// linked are the Go modules the fixture names, at the versions it names: modulePath's
+// own module, and the two its protobuf types come from. The program must be built
+// with exactly these.
+var linked = []struct{ path, version string }{
+	{"github.com/cometbft/cometbft", modVersion},
+	{"github.com/cometbft/cometbft/api", "v1.0.0"},
+	{"github.com/cosmos/gogoproto", "v1.7.0"},
+}
 
 // ---------------------------------------------------------------------------
 // Fixture schema
@@ -192,14 +183,14 @@ func (b *builder) addTree(name string, leafData [][]byte, root []byte, writeData
 	for i, d := range leafData {
 		lh[i] = cmtLeafHash(d)
 		b.eq(name+": leaf hash via HashFromByteSlices single-leaf", merkle.HashFromByteSlices([][]byte{d}), lh[i])
-		b.eq(name+": leaf hash vs RFC 9162 reference", rfcLeafHash(d), lh[i])
+		b.eq(name+": leaf hash vs RFC 9162 reference", rfc.Leaf(d), lh[i])
 	}
 	b.eq(name+": HashFromByteSlices", merkle.HashFromByteSlices(leafData), root)
 	b.eq(name+": HashFromByteSlicesIterative", merkle.HashFromByteSlicesIterative(leafData), root)
 	pr, _ := merkle.ProofsFromByteSlices(leafData)
 	b.eq(name+": ProofsFromByteSlices root", pr, root)
 	b.eq(name+": root from leaf hashes via getSplitPoint/innerHash", implRootFromLeafHashes(lh), root)
-	b.eq(name+": RFC 9162 reference MTH", rfcMTHFromLeafHashes(lh), root)
+	b.eq(name+": RFC 9162 reference MTH", rfc.MTH(lh), root)
 	var ld []string
 	if writeData {
 		ld = hxs(leafData)
@@ -238,7 +229,7 @@ func boolp(v bool) *bool { return &v }
 
 func (b *builder) addInclusion(c incl) {
 	v, _ := implVerifyLeafHash(c.leafHash, c.index, c.total, c.aunts, c.root)
-	r := rfcVerify(c.index, c.total, c.leafHash, c.aunts, c.root)
+	r := rfc.VerifyInclusionInt64(c.leafHash, c.index, c.total, c.aunts, c.root)
 	var rfcValid *bool
 	if v != r {
 		b.rfcDisagree++
@@ -285,7 +276,7 @@ func (b *builder) addInclusion(c incl) {
 
 // checkPath confirms a prover's aunts for leaf i equal RFC 9162 PATH(i, D[n]).
 func (b *builder) checkPath(what string, i int, lh [][]byte, aunts [][]byte) {
-	want := rfcPath(i, lh)
+	want := rfc.Path(uint64(i), lh)
 	b.truth(fmt.Sprintf("%s leaf %d: aunts equal RFC 9162 PATH (length %d vs %d)", what, i, len(aunts), len(want)), len(aunts) == len(want))
 	for j := range want {
 		if j < len(aunts) {
@@ -342,11 +333,11 @@ func build() *builder {
 		got := cmtGetSplitPoint(sp.length)
 		b.truth(fmt.Sprintf("getSplitPoint(%d) = %d, upstream table says %d", sp.length, got, sp.want), got == sp.want)
 		if sp.length > 1 {
-			b.truth(fmt.Sprintf("getSplitPoint(%d) = %d, RFC 9162 k = %d", sp.length, got, rfcSplit(int(sp.length))), got == int64(rfcSplit(int(sp.length))))
+			b.truth(fmt.Sprintf("getSplitPoint(%d) = %d, RFC 9162 k = %d", sp.length, got, ours.Split(uint64(sp.length))), got == int64(ours.Split(uint64(sp.length))))
 		}
 	}
 	for n := int64(2); n <= 4096; n++ {
-		b.truth(fmt.Sprintf("getSplitPoint(%d) vs RFC 9162 k", n), cmtGetSplitPoint(n) == int64(rfcSplit(int(n))))
+		b.truth(fmt.Sprintf("getSplitPoint(%d) vs RFC 9162 k", n), cmtGetSplitPoint(n) == int64(ours.Split(uint64(n))))
 	}
 
 	// --- empty tree root: every upstream literal must agree with every code path.
@@ -361,7 +352,7 @@ func build() *builder {
 	b.eq("block_test.go:211-215 emptyBytes vs (*Data)(nil).Hash()", (*types.Data)(nil).Hash(), upEmptyBytes)
 	b.eq("block_test.go:211-215 emptyBytes vs new(Data).Hash()", new(types.Data).Hash(), upEmptyBytes)
 	b.eq("validator_set_test.go:49-53 vs NewValidatorSet(nil).Hash()", types.NewValidatorSet(nil).Hash(), upEmptyValSetHash)
-	b.eq("empty root vs RFC 9162 reference", rfcEmptyRoot(), empty)
+	b.eq("empty root vs RFC 9162 reference", rfc.Empty(), empty)
 	er2 := hx(empty)
 	b.fx.EmptyRoot = &er2
 
@@ -371,7 +362,7 @@ func build() *builder {
 		h := unhex(upRFC6962EmptyLeaf)
 		b.eq("rfc6962_test.go:50 empty leaf via leafHash", cmtLeafHash([]byte{}), h)
 		b.eq("rfc6962_test.go:50 empty leaf via HashFromByteSlices", merkle.HashFromByteSlices([][]byte{{}}), h)
-		b.eq("rfc6962_test.go:50 empty leaf vs RFC 9162", rfcLeafHash(nil), h)
+		b.eq("rfc6962_test.go:50 empty leaf vs RFC 9162", rfc.Leaf(nil), h)
 		b.fx.HashChecks = append(b.fx.HashChecks, HashCheck{
 			Name: "published: crypto/merkle/rfc6962_test.go:46-52 TestRFC6962Hasher 'RFC6962 Empty Leaf' (leaf data is the empty string, line 29)",
 			Kind: "leaf", InputHex: &in, Hash: hx(h),
@@ -382,7 +373,7 @@ func build() *builder {
 		h := unhex(upRFC6962Leaf)
 		b.eq("rfc6962_test.go:56 leaf via leafHash", cmtLeafHash(upRFC6962LeafInput), h)
 		b.eq("rfc6962_test.go:56 leaf via HashFromByteSlices", merkle.HashFromByteSlices([][]byte{upRFC6962LeafInput}), h)
-		b.eq("rfc6962_test.go:56 leaf vs RFC 9162", rfcLeafHash(upRFC6962LeafInput), h)
+		b.eq("rfc6962_test.go:56 leaf vs RFC 9162", rfc.Leaf(upRFC6962LeafInput), h)
 		b.fx.HashChecks = append(b.fx.HashChecks, HashCheck{
 			Name: "published: crypto/merkle/rfc6962_test.go:53-58 TestRFC6962Hasher 'RFC6962 Leaf' (leaf data \"L123456\", line 27)",
 			Kind: "leaf", InputHex: &in, Hash: hx(h),
@@ -392,7 +383,7 @@ func build() *builder {
 		l, r := hx(upRFC6962NodeLeft), hx(upRFC6962NodeRight)
 		h := unhex(upRFC6962Node)
 		b.eq("rfc6962_test.go:62 node via innerHash", cmtInnerHash(upRFC6962NodeLeft, upRFC6962NodeRight), h)
-		b.eq("rfc6962_test.go:62 node vs RFC 9162", rfcNodeHash(upRFC6962NodeLeft, upRFC6962NodeRight), h)
+		b.eq("rfc6962_test.go:62 node vs RFC 9162", rfc.Node(upRFC6962NodeLeft, upRFC6962NodeRight), h)
 		b.fx.HashChecks = append(b.fx.HashChecks, HashCheck{
 			Name: "published: crypto/merkle/rfc6962_test.go:59-64 TestRFC6962Hasher 'RFC6962 Node' (children are the 4-byte strings \"N123\" and \"N456\", not 32-byte hashes)",
 			Kind: "node", Left: &l, Right: &r, Hash: hx(h),
@@ -858,7 +849,7 @@ func (b *builder) partSets() {
 			b.truth(fmt.Sprintf("%s: Proof.Verify on the proof exactly as passed to AddPart says %v, leaf-hash-level verifier says %v", names[k], ev, v), ev == v)
 			disc := ""
 			if k == 3 {
-				r := rfcVerify(p.Proof.Index, p.Proof.Total, leafHash, p.Proof.Aunts, root)
+				r := rfc.VerifyInclusionInt64(leafHash, p.Proof.Index, p.Proof.Total, p.Proof.Aunts, root)
 				trace, traceOK := rfcFnSnTrace(uint64(p.Proof.Index), uint64(p.Proof.Total), len(p.Proof.Aunts))
 				b.truth("TestWrongProof 'bad proof total': RFC 9162 section 2.1.3.2 index bookkeeping completes", traceOK)
 				b.truth("TestWrongProof 'bad proof total': Proof.Verify accepts and RFC 9162 section 2.1.3.2 accepts", v && r)
@@ -981,7 +972,7 @@ func (b *builder) txUnchangable() {
 					continue
 				}
 				same := proof.Proof.Index == good.Proof.Index && proof.Proof.Total == good.Proof.Total &&
-					bytes.Equal(proof.Proof.LeafHash, good.Proof.LeafHash) && equalAunts(proof.Proof.Aunts, good.Proof.Aunts)
+					bytes.Equal(proof.Proof.LeafHash, good.Proof.LeafHash) && slices.EqualFunc(proof.Proof.Aunts, good.Proof.Aunts, bytes.Equal)
 				if same {
 					b.txStats["decoded to the original proof"]++
 					continue
@@ -1003,7 +994,7 @@ func (b *builder) txUnchangable() {
 				if !bytes.Equal(proof.Proof.LeafHash, good.Proof.LeafHash) {
 					changed = append(changed, "Data and LeafHash")
 				}
-				if !equalAunts(proof.Proof.Aunts, good.Proof.Aunts) {
+				if !slices.EqualFunc(proof.Proof.Aunts, good.Proof.Aunts, bytes.Equal) {
 					changed = append(changed, fmt.Sprintf("Aunts (%d->%d)", len(good.Proof.Aunts), len(proof.Proof.Aunts)))
 				}
 				expect := "invalid"
@@ -1024,18 +1015,6 @@ func (b *builder) txUnchangable() {
 			}
 		}
 	}
-}
-
-func equalAunts(a, b [][]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !bytes.Equal(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 func (b *builder) strictnessProbes() {
@@ -1072,7 +1051,7 @@ func (b *builder) strictnessProbes() {
 	b.addInclusion(incl{
 		name:     "generated: strictness probe: tree_size 0, leaf_index 0, empty path, root = empty-tree root",
 		leafHash: proofs1[0].LeafHash, leafData: items1[0], hasData: true,
-		index: 0, total: 0, aunts: [][]byte{}, root: rfcEmptyRoot(), expect: "none",
+		index: 0, total: 0, aunts: [][]byte{}, root: rfc.Empty(), expect: "none",
 	})
 }
 
@@ -1156,21 +1135,6 @@ func (b *builder) finish() {
 }
 
 // ---------------------------------------------------------------------------
-// Serialization
-// ---------------------------------------------------------------------------
-
-func encode(fx *Fixture) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(fx); err != nil {
-		panic(err)
-	}
-	return buf.Bytes()
-}
-
-// ---------------------------------------------------------------------------
 // File-driven confirmation
 // ---------------------------------------------------------------------------
 
@@ -1250,7 +1214,7 @@ func confirmFile(fx *Fixture) *confirmResult {
 			c.ok(bytes.Equal(merkle.HashFromByteSlices(nil), er), "empty_root vs HashFromByteSlices(nil)")
 			c.ok(bytes.Equal(merkle.HashFromByteSlices([][]byte{}), er), "empty_root vs HashFromByteSlices([])")
 			c.ok(bytes.Equal(cmtEmptyHash(), er), "empty_root vs emptyHash()")
-			c.ok(bytes.Equal(rfcEmptyRoot(), er), "empty_root vs RFC 9162")
+			c.ok(bytes.Equal(rfc.Empty(), er), "empty_root vs RFC 9162")
 		}
 	}
 
@@ -1273,7 +1237,7 @@ func confirmFile(fx *Fixture) *confirmResult {
 			_, ps := merkle.ProofsFromByteSlices([][]byte{in})
 			c.ok(bytes.Equal(ps[0].LeafHash, want), "%s: ProofsFromByteSlices LeafHash", h.Name)
 			c.ok(bytes.Equal(cmtLeafHash(in), want), "%s: leafHash", h.Name)
-			c.ok(bytes.Equal(rfcLeafHash(in), want), "%s: RFC 9162 leaf hash", h.Name)
+			c.ok(bytes.Equal(rfc.Leaf(in), want), "%s: RFC 9162 leaf hash", h.Name)
 		case "node":
 			if h.Left == nil || h.Right == nil {
 				c.fail("%s: node hash check without left and right", h.Name)
@@ -1285,7 +1249,7 @@ func confirmFile(fx *Fixture) *confirmResult {
 				continue
 			}
 			c.ok(bytes.Equal(cmtInnerHash(l, r), want), "%s: innerHash", h.Name)
-			c.ok(bytes.Equal(rfcNodeHash(l, r), want), "%s: RFC 9162 node hash", h.Name)
+			c.ok(bytes.Equal(rfc.Node(l, r), want), "%s: RFC 9162 node hash", h.Name)
 		default:
 			c.fail("%s: unknown kind %q", h.Name, h.Kind)
 		}
@@ -1348,7 +1312,7 @@ func confirmFile(fx *Fixture) *confirmResult {
 			lh = l
 		}
 		c.ok(bytes.Equal(implRootFromLeafHashes(lh), root), "%s: root from leaf hashes via getSplitPoint/innerHash", t.Name)
-		c.ok(bytes.Equal(rfcMTHFromLeafHashes(lh), root), "%s: RFC 9162 MTH", t.Name)
+		c.ok(bytes.Equal(rfc.MTH(lh), root), "%s: RFC 9162 MTH", t.Name)
 		byRoot[t.Root] = append(byRoot[t.Root], treeData{data, lh})
 	}
 
@@ -1366,7 +1330,7 @@ func confirmFile(fx *Fixture) *confirmResult {
 		if in.RFC9162Valid != nil {
 			rfcWant = *in.RFC9162Valid
 		}
-		c.ok(rfcVerify(in.LeafIndex, in.TreeSize, lh, path, root) == rfcWant, "%s: RFC 9162 verifier disagrees with the fixture's RFC answer %v", in.Name, rfcWant)
+		c.ok(rfc.VerifyInclusionInt64(lh, in.LeafIndex, in.TreeSize, path, root) == rfcWant, "%s: RFC 9162 verifier disagrees with the fixture's RFC answer %v", in.Name, rfcWant)
 		if d, ok := byLeafHash[in.LeafHash]; ok {
 			p := merkle.Proof{Total: in.TreeSize, Index: in.LeafIndex, LeafHash: lh, Aunts: path}
 			c.ok((p.Verify(root, d) == nil) == in.Valid, "%s: exported Proof.Verify disagrees with fixture", in.Name)
@@ -1377,10 +1341,10 @@ func confirmFile(fx *Fixture) *confirmResult {
 				if int64(len(td.lh)) == in.TreeSize && in.LeafIndex >= 0 && in.LeafIndex < in.TreeSize && bytes.Equal(td.lh[in.LeafIndex], lh) {
 					if td.data != nil {
 						_, ps := merkle.ProofsFromByteSlices(td.data)
-						c.ok(equalAunts(ps[in.LeafIndex].Aunts, path), "%s: path differs from ProofsFromByteSlices", in.Name)
+						c.ok(slices.EqualFunc(ps[in.LeafIndex].Aunts, path, bytes.Equal), "%s: path differs from ProofsFromByteSlices", in.Name)
 						c.pathFromProver++
 					}
-					c.ok(equalAunts(rfcPath(int(in.LeafIndex), td.lh), path), "%s: path differs from RFC 9162 PATH over the tree's leaf hashes", in.Name)
+					c.ok(slices.EqualFunc(rfc.Path(uint64(in.LeafIndex), td.lh), path, bytes.Equal), "%s: path differs from RFC 9162 PATH over the tree's leaf hashes", in.Name)
 					c.pathFromReference++
 					break
 				}
@@ -1391,136 +1355,32 @@ func confirmFile(fx *Fixture) *confirmResult {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
-}
-
-// maxFailLines caps the FAIL lines printed per phase.
-const maxFailLines = 200
-
-const usageText = `usage: go run . -fixtures <path> [-ours <path>] [-write]
-
-  -fixtures <path>  the fixture file to confirm (required)
-  -ours <path>      also check the truestamp_merkle vectors (vectors/merkle.json)
-  -write            regenerate the fixture file, then confirm it
-`
-
-// oneLine keeps a FAIL message on a single line.
-func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-// usageFail prints the one line a bad command line gets and returns status 1.
-func usageFail(format string, args ...any) int {
-	fmt.Println("FAIL usage: " + oneLine(fmt.Sprintf(format, args...)))
-	return 1
-}
-
-// run is the whole program; it returns the exit status.
-func run(args []string) (code int) {
-	defer func() {
-		if r := recover(); r != nil {
-			code = usageFail("internal error while reading the arguments: %v", r)
-		}
-	}()
-
-	fs := flag.NewFlagSet("cometbft-crypto-merkle", flag.ContinueOnError)
-	fs.SetOutput(io.Discard) // errors become one FAIL line; -h prints usageText
-	write := fs.Bool("write", false, "")
-	path := fs.String("fixtures", "", "")
-	ours := fs.String("ours", "", "")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(os.Stderr, usageText)
-			return 0
-		}
-		return usageFail("%v", err)
-	}
-	if fs.NArg() > 0 {
-		return usageFail("unexpected argument %q", fs.Arg(0))
-	}
-	given := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
-	if !given["fixtures"] {
-		return usageFail("-fixtures <path> is required")
-	}
-	if *path == "" {
-		return usageFail("-fixtures needs a non-empty path")
-	}
-	if given["ours"] && *ours == "" {
-		return usageFail("-ours needs a non-empty path")
-	}
-
-	status := 0
-	if !runPhase("fixtures", func() (string, []string) { return checkFixtures(*path, *write) }) {
-		status = 1
-	}
-	if given["ours"] && !runPhase("ours", func() (string, []string) { return checkOurs(*ours) }) {
-		status = 1
-	}
-	return status
-}
-
-// runPhase runs one phase, printing its OK line or one "FAIL <phase> " line per
-// problem. A panic inside the phase becomes one FAIL line. It reports success.
-func runPhase(phase string, check func() (string, []string)) (ok bool) {
-	prefix := "FAIL " + phase + " "
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Println(prefix + oneLine(fmt.Sprintf("internal error: %v", r)))
-			ok = false
-		}
-	}()
-	counts, fails := check()
-	if len(fails) == 0 {
-		fmt.Printf("OK %s %s@%s: %s\n", phase, modulePath, modVersion, counts)
-		return true
-	}
-	for i, f := range fails {
-		if i == maxFailLines {
-			fmt.Printf("%s... and %d more\n", prefix, len(fails)-maxFailLines)
-			break
-		}
-		fmt.Println(prefix + oneLine(f))
-	}
-	return false
+	ours.Main(ours.Program{Name: "cometbft-crypto-merkle", ID: modulePath + "@" + modVersion, Fixtures: checkFixtures, Ours: checkOurs})
 }
 
 // checkFixtures regenerates the fixture (writing it first with -write) and
 // confirms the file at path. It returns the counts for the OK line, or the
 // failures.
 func checkFixtures(path string, write bool) (string, []string) {
+	var wrong []string
+	for _, m := range linked {
+		if err := ours.Linked(m.path, m.version); err != nil {
+			wrong = append(wrong, err.Error())
+		}
+	}
+	if len(wrong) > 0 {
+		return "", wrong
+	}
 	b := build()
 	b.finish()
-	regenerated := encode(&b.fx)
-
-	if write {
-		if len(b.fails) > 0 {
-			return "", append(b.fails, fmt.Sprintf("%d build checks failed; %s not written", len(b.fails), path))
-		}
-		if err := os.WriteFile(path, regenerated, 0o644); err != nil {
-			return "", []string{"write: " + err.Error()}
-		}
-	}
-
-	onDisk, err := os.ReadFile(path)
-	if err != nil {
-		return "", append(b.fails, "read: "+err.Error())
-	}
-	var fails []string
-	fails = append(fails, b.fails...)
-	if !bytes.Equal(onDisk, regenerated) {
-		at := 0
-		for at < len(onDisk) && at < len(regenerated) && onDisk[at] == regenerated[at] {
-			at++
-		}
-		fails = append(fails, fmt.Sprintf("%s differs from the regenerated fixture, first at line %d", path, bytes.Count(onDisk[:at], []byte("\n"))+1))
-	}
-	if len(onDisk) > maxFixtureBytes {
-		fails = append(fails, fmt.Sprintf("%s is %d bytes, over the %d-byte budget", path, len(onDisk), maxFixtureBytes))
+	if write && len(b.fails) > 0 {
+		return "", append(b.fails, fmt.Sprintf("%d build checks failed; %s not written", len(b.fails), path))
 	}
 	var fx Fixture
-	if err := json.Unmarshal(onDisk, &fx); err != nil {
-		return "", append(fails, "parse: "+err.Error())
+	onDisk, fails := ours.ReadFixture(path, ours.Encode(&b.fx), write, maxFixtureBytes, &fx)
+	fails = append(b.fails, fails...)
+	if onDisk == nil {
+		return "", fails
 	}
 	c := confirmFile(&fx)
 	fails = append(fails, c.fails...)
@@ -1556,14 +1416,11 @@ func checkFixtures(path string, write bool) (string, []string) {
 		count(in.Name)
 	}
 
-	if len(fails) > 0 {
-		return "", fails
-	}
 	rfcNote := "RFC 9162 reference agrees with the verifier on every case"
 	if b.rfcDisagree > 0 {
 		rfcNote = fmt.Sprintf("RFC 9162 reference disagrees with the verifier on %d cases", b.rfcDisagree)
 	}
 	return fmt.Sprintf("%d hash checks, %d trees, %d inclusion (%d valid, %d invalid; %d also via exported Proof.Verify, %d valid paths re-derived by the prover and %d by the RFC reference), %d published + %d generated cases, %d discrepancies, %d rfc9162_valid overrides; %s; %d build checks + %d file checks; %d bytes",
 		len(fx.HashChecks), len(fx.Trees), len(fx.Inclusion), nValid, nInvalid,
-		c.exportedVerify, c.pathFromProver, c.pathFromReference, nPub, nGen, len(fx.Discrepancies), nOverride, rfcNote, b.checks, c.checks, len(onDisk)), nil
+		c.exportedVerify, c.pathFromProver, c.pathFromReference, nPub, nGen, len(fx.Discrepancies), nOverride, rfcNote, b.checks, c.checks, len(onDisk)), fails
 }

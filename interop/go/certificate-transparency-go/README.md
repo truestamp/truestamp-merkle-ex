@@ -18,14 +18,14 @@ It does two things:
    regenerates the fixture from upstream test code (held byte for byte in
    `upstream_vectors.go`) and from the module's own hasher and verifier. The
    file must equal that output byte for byte, and every value is checked again.
-2. With `-ours`, it checks truestamp_merkle's own vectors
+2. With `-ours`, it checks truestamp_merkle's own known answers
    (`vectors/merkle.json`) with the module's `TreeHasher` and
-   `MerkleVerifier`. The module has no tree builder and no prover, so roots
-   come from an RFC 9162 recursion that hashes only through the module's
-   hasher, the module's verifier must accept every leaf and path, and each
-   tree's `depth` must be its longest RFC 9162 path over the module's hasher.
-   The `index_out_of_range` and `wrong_path_length` refusals must be refused
-   for the same reason.
+   `MerkleVerifier`, through the shared checker in `interop/go/ours`. The
+   module has no tree builder and no prover, so roots come from RFC 9162's
+   MTH recursion over the module's hasher, and no proof is generated: every
+   inclusion and consistency proof in the file must pass the module's
+   verifier, and every refusal an RFC 9162 verifier must make must be
+   refused against every root the checker offers.
 
 ## Running it
 
@@ -50,25 +50,29 @@ missing or empty value, a stray argument) prints the single line
 
 ## How strict `-ours` is
 
-`constants`, `trees`, `walk_accepts` and `walk_refusals` must be present and
-non-empty, and every tree with entries must list paths. Unknown fields are
-ignored, so a new field does not break the check. In a case the program
-checks, a required field that is missing or has the wrong type is a FAIL.
-Two kinds of case are skipped, counted and named on the OK line: a checked
-refusal whose digest or path node is not a hex digest, so there is no byte
-value to pass to the module, and an integer that does not fit an `int64`. The
-expected counts are pinned in `ours.go`: 0 refusals accepted, 1 `walk_accepts`
-case skipped (`tree_size` 2^64 - 1) and 1 in-scope `walk_refusals` case
-skipped (the path node `"bad"`). Any other count is a FAIL.
+The checker reads `vectors/merkle.json` strictly: a member it does not know,
+a hash that is not 32 bytes or an empty section fails the run. The refusals
+the module accepts are pinned by name in `ours.go`, each with its reason; a
+case that comes out any other way is a FAIL. Accepted: the inclusion refusals
+with a leaf hash or a node of the wrong length (the module checks no length),
+a consistency proof from size 0 with no nodes (the module takes any tree as
+consistent with the empty one), and equal sizes with an old root of 31 bytes.
+Not asked: the 15 cases with a size past 2^63 - 1 (the module's sizes and
+indices are `int64`), a number `ours.go` pins, and the refusals whose leaf,
+old root or node is a number or null. The OK line counts both. A refusal must
+also give one of the module's error texts that `ours.go` lists for it. An
+inclusion proof whose leaf data the file gives is verified both by hash and
+from the data, and the two must agree.
 
 The program reads nothing outside this directory apart from the two paths it
-is given. It needs Go 1.26 and the modules in `go.sum`. Once they are in the
-module cache it needs no network (`GOFLAGS=-mod=mod GOPROXY=off` works).
+is given. It needs Go 1.26, the modules in `go.sum` and the shared checker
+in `../ours` (a `replace` in `go.mod`). Once the modules are in the module
+cache it needs no network (`GOFLAGS=-mod=mod GOPROXY=off` works).
 
 ## Files
 
-- `main.go`: the fixture check, and the command line.
-- `ours.go`: the `-ours` check.
+- `main.go`: the fixture check. The command line is `ours.Main`'s.
+- `ours.go`: the `-ours` check, an adapter over `interop/go/ours`.
 - `upstream_vectors.go`: upstream test code, copied byte for byte.
 - `testdata/certificate-transparency-go@v1.0.16/`: upstream files vendored
   byte for byte. Their SHA-256 values are pinned in `main.go`.

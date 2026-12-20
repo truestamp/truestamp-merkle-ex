@@ -13,22 +13,28 @@ permissions:
 
 jobs:
   test:
-    # The Elixir 1.19.3 leg names itself, since it shares OTP 28 with a 1.20.1 leg.
+    # A second Elixir on an OTP release names its leg, so the two can be told apart.
     name: ${{ matrix.name || format('Test (OTP {0})', matrix.otp) }}
     # Pinned: mise finds prebuilt Erlang for Ubuntu 20.04, 22.04 and 24.04, and
     # ubuntu-latest moves to a release it does not map.
     runs-on: ubuntu-24.04
 
     # Every gate on each leg: the versions pinned in .tool-versions (Elixir 1.20.1 on OTP
-    # 29); Elixir 1.20.1 built for each earlier OTP that Elixir 1.20 supports (28 and 27);
-    # and Elixir 1.19.3 on OTP 28.1.1, since mix.exs allows Elixir 1.19 or later and 1.19.3
-    # is the oldest version CI tests. Each pinned Erlang and Elixir is prebuilt on
-    # builds.hex.pm for Ubuntu 24.04.
+    # 29); the newest Elixir 1.20 patch on the same OTP; Elixir 1.20.1 built for each
+    # earlier OTP the library supports (28 and 27, the oldest; see SECURITY.md); and Elixir
+    # 1.19.0 on OTP 28.1.1, the floor mix.exs allows (Elixir 1.19 or later). Each pinned
+    # Erlang and Elixir is prebuilt on builds.hex.pm for Ubuntu 24.04.
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The Go interop programs check other implementations, so one leg runs them.
           - otp: "29"
+            interop: true
+          - otp: "29"
+            erlang: 29.0.2
+            elixir: 1.20.5-otp-29
+            name: Test (OTP 29, Elixir 1.20.5)
           - otp: "28"
             erlang: 28.5.0.7
             elixir: 1.20.1-otp-28
@@ -37,8 +43,8 @@ jobs:
             elixir: 1.20.1-otp-27
           - otp: "28"
             erlang: 28.1.1
-            elixir: 1.19.3-otp-28
-            name: Test (OTP 28, Elixir 1.19.3)
+            elixir: 1.19.0-otp-28
+            name: Test (OTP 28, Elixir 1.19.0)
 
     env:
       MIX_ENV: test
@@ -115,8 +121,9 @@ jobs:
       - name: The gate (task ci)
         # The same gates as `task precommit`, with formatting checked rather than
         # rewritten: strict compile, credo, dialyzer (its PLTs are in the cached _build),
-        # vectors/merkle.json current, no unused deps,
-        # and the test suite with the Go interop programs (--include go_interop), which
-        # rebuild every vectors/interop/ file and check vectors/merkle.json with each Go
-        # implementation.
-        run: task ci
+        # vectors/merkle.json current, no unused deps, the docs without warnings, the
+        # example, and the test suite at 100% line coverage. On the interop leg the suite
+        # also runs the Go interop programs (--include go_interop), which regenerate every
+        # vectors/interop/ file and require the committed one byte for byte, and check
+        # vectors/merkle.json with each Go implementation.
+        run: task ci INTEROP=${{ matrix.interop && 'true' || 'false' }}

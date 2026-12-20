@@ -7,53 +7,30 @@
 // Copyright 2009 The Go Authors; see LICENSE-golang-x-mod and NOTICE.
 
 // Command x-mod-sumdb-tlog builds and checks the fixture file of
-// golang.org/x/mod (package sumdb/tlog) known answers, and optionally checks
-// the truestamp_merkle library's own vectors with the same implementation. It
-// lives at interop/go/x-mod-sumdb-tlog/ in the truestamp_merkle repository,
-// and its fixture at vectors/interop/x-mod-sumdb-tlog.json. From this
-// directory:
+// golang.org/x/mod (package sumdb/tlog) known answers, and with -ours checks the
+// truestamp_merkle library's own vectors with the same implementation (ours.go).
+// It lives at interop/go/x-mod-sumdb-tlog/ in the truestamp_merkle repository,
+// and its fixture at vectors/interop/x-mod-sumdb-tlog.json. Its command line
+// and result lines are ours.Main's.
 //
-//	go run . -fixtures ../../../vectors/interop/x-mod-sumdb-tlog.json
-//	    check the fixture file
-//	go run . -fixtures ../../../vectors/interop/x-mod-sumdb-tlog.json -write
-//	    regenerate the fixture file from the upstream literals and tlog, then
-//	    check it
-//	go run . -fixtures ../../../vectors/interop/x-mod-sumdb-tlog.json -ours ../../../vectors/merkle.json
-//	    also check the library's vectors/merkle.json
-//
-// -fixtures is required. The check confirms, entry by entry, that
-// golang.org/x/mod/sumdb/tlog reproduces every value with its own functions
-// (RecordHash, NodeHash, StoredHashes, StoredHashesForRecordHash, TreeHash,
-// ProveRecord, CheckRecord, and TileHashReader for the sumdb client's
-// lookups). It also regenerates the fixture from the upstream literals in
-// upstream.go and requires the file to be byte-identical, so nothing can be
-// missing, added, or edited by hand. -ours is described in ours.go.
-//
-// On success it prints one line "OK fixtures golang.org/x/mod@v0.41.0:
-// <counts>", with -ours a second line "OK ours golang.org/x/mod@v0.41.0:
-// <counts>", and exits 0. Each problem is one line starting "FAIL fixtures "
-// or "FAIL ours ", and the exit status is 1. A bad command line (an unknown
-// flag, a flag without its value or with an empty one, a repeated flag, a
-// positional argument, or no -fixtures) is one line "FAIL usage: <reason>"
-// and exit status 1. -h and -help print the usage to stderr and exit 0. A
-// panic in any phase becomes one FAIL line of that phase. It reads no file
-// except the -fixtures and -ours paths.
+// The check confirms, entry by entry, that golang.org/x/mod/sumdb/tlog
+// reproduces every value with its own functions (RecordHash, NodeHash,
+// StoredHashes, StoredHashesForRecordHash, TreeHash, ProveRecord, CheckRecord,
+// ProveTree, CheckTree, and TileHashReader for the sumdb client's lookups). It
+// also regenerates the fixture from the upstream literals in upstream.go and
+// requires the file to be byte-identical, so nothing can be missing, added, or
+// edited by hand. It reads no file except the -fixtures and -ours paths.
 package main
 
 import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"os"
-	"runtime/debug"
-	"strconv"
+	"slices"
 	"strings"
 
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 	"golang.org/x/mod/sumdb/tlog"
 )
 
@@ -102,17 +79,18 @@ type Inclusion struct {
 }
 
 type Fixture struct {
-	Implementation string      `json:"implementation"`
-	Version        string      `json:"version"`
-	License        string      `json:"license"`
-	Sources        []string    `json:"sources"`
-	EmptyRoot      *string     `json:"empty_root"`
-	HashChecks     []HashCheck `json:"hash_checks"`
-	Trees          []Tree      `json:"trees"`
-	Inclusion      []Inclusion `json:"inclusion"`
-	Deviations     []string    `json:"deviations"`
-	Discrepancies  []string    `json:"discrepancies"`
-	Notes          string      `json:"notes"`
+	Implementation string        `json:"implementation"`
+	Version        string        `json:"version"`
+	License        string        `json:"license"`
+	Sources        []string      `json:"sources"`
+	EmptyRoot      *string       `json:"empty_root"`
+	HashChecks     []HashCheck   `json:"hash_checks"`
+	Trees          []Tree        `json:"trees"`
+	Inclusion      []Inclusion   `json:"inclusion"`
+	Consistency    []Consistency `json:"consistency"`
+	Deviations     []string      `json:"deviations"`
+	Discrepancies  []string      `json:"discrepancies"`
+	Notes          string        `json:"notes"`
 }
 
 // storage is a tlog.HashReader over the stored-hash layout tlog writes.
@@ -632,6 +610,36 @@ func generate() (*Fixture, error) {
 	for _, c := range f.Inclusion {
 		f.Discrepancies = append(f.Discrepancies, caseDiscrepancies(c)...)
 	}
+
+	// Consistency: tree proofs over the fixture's trees, labeled by the
+	// replayed client lookups. Where tlog.CheckTree differs from RFC 9162
+	// section 2.1.4.2, rfc9162_valid carries the RFC answer.
+	byName := map[string]Tree{}
+	for _, t := range f.Trees {
+		byName[t.Name] = t
+	}
+	f.Consistency, err = consistencyCases(byName, verdicts)
+	if err != nil {
+		return nil, err
+	}
+	if err := matchTreeStatements(f.Consistency, verdicts); err != nil {
+		return nil, err
+	}
+	for i := range f.Consistency {
+		c := &f.Consistency[i]
+		r, err := rfcVerifyConsistencyCase(*c)
+		if err != nil {
+			return nil, err
+		}
+		if r != c.Valid {
+			rv := r
+			c.RFC9162Valid = &rv
+			f.Deviations = append(f.Deviations, rfcTreeDeviation(*c))
+		}
+	}
+	for _, c := range f.Consistency {
+		f.Discrepancies = append(f.Discrepancies, consistencyDiscrepancies(c)...)
+	}
 	f.Notes = buildNotes(trapCounts(edges, meta), len(edges), entryCounts(f))
 	return f, nil
 }
@@ -750,6 +758,23 @@ func entryCounts(f *Fixture) map[string]int {
 		n["inclusion_"+entryKind(c.Name)]++
 		n["expect_"+c.UpstreamExpectation]++
 	}
+	for _, c := range f.Consistency {
+		n[entryKind(c.Name)]++
+		n["consistency_cases"]++
+		n["consistency_"+entryKind(c.Name)]++
+		n["cexpect_"+c.UpstreamExpectation]++
+		switch {
+		case strings.Contains(c.Name, consistencyEdgeTag):
+			n["consistency_edge"]++
+			if c.Valid {
+				n["consistency_edge_valid"]++
+			}
+		case strings.HasPrefix(c.Name, testTreeCasePrefix):
+			n["ctest_"+c.UpstreamExpectation]++
+		default:
+			n["cclient_"+c.UpstreamExpectation]++
+		}
+	}
 	return n
 }
 
@@ -787,17 +812,6 @@ func caseDiscrepancies(c Inclusion) []string {
 	return out
 }
 
-func encode(f *Fixture) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(f); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 // ---------- verification of a fixture file, entry by entry ----------
 
 type checker struct {
@@ -818,8 +832,8 @@ func verify(f *Fixture) (*checker, map[string]int) {
 	if f.Implementation != implementation {
 		c.fail("implementation = %q, want the module path %q", f.Implementation, implementation)
 	}
-	if f.Version != linkedVersion() {
-		c.fail("version = %q, but the linked %s is %q", f.Version, modulePath, linkedVersion())
+	if f.Version != moduleVersion {
+		c.fail("version = %q, but the linked %s is %q", f.Version, modulePath, moduleVersion)
 	}
 	if f.License != moduleLicense {
 		c.fail("license = %q, want %q", f.License, moduleLicense)
@@ -1114,7 +1128,7 @@ func verify(f *Fixture) (*checker, map[string]int) {
 				continue
 			}
 			if in.Valid {
-				if !equalProof(p, want) {
+				if !slices.Equal(p, want) {
 					c.fail("inclusion %q: path differs from tlog.ProveRecord", in.Name)
 					continue
 				}
@@ -1189,8 +1203,22 @@ func verify(f *Fixture) (*checker, map[string]int) {
 		}
 	}
 
+	// consistency: every verdict with tlog.CheckTree, and the whole section
+	// against its derivation from the fixture's trees and the replay.
+	var derived []Consistency
+	if replayed {
+		var err error
+		if derived, err = consistencyCases(byName, verdicts); err != nil {
+			c.fail("consistency: deriving the section from the fixture's trees: %v", err)
+			derived = nil
+		} else if err := matchTreeStatements(f.Consistency, verdicts); err != nil {
+			c.fail("consistency: %v", err)
+		}
+	}
+	discrepancies = append(discrepancies, checkConsistency(c, f, derived, counts)...)
+
 	if strings.Join(discrepancies, "\n") != strings.Join(f.Discrepancies, "\n") {
-		c.fail("discrepancies in the fixture do not match what tlog.CheckRecord and RFC 9162 give now")
+		c.fail("discrepancies in the fixture do not match what tlog.CheckRecord, tlog.CheckTree and RFC 9162 give now")
 	} else {
 		c.ok()
 	}
@@ -1198,6 +1226,11 @@ func verify(f *Fixture) (*checker, map[string]int) {
 	for _, in := range f.Inclusion {
 		if in.RFC9162Valid != nil {
 			deviations = append(deviations, rfcDeviation(in))
+		}
+	}
+	for _, in := range f.Consistency {
+		if in.RFC9162Valid != nil {
+			deviations = append(deviations, rfcTreeDeviation(in))
 		}
 	}
 	if strings.Join(deviations, "\n") != strings.Join(f.Deviations, "\n") {
@@ -1212,6 +1245,9 @@ func verify(f *Fixture) (*checker, map[string]int) {
 	}
 	for _, h := range f.HashChecks {
 		counts[entryKind(h.Name)]++
+	}
+	if len(f.Consistency) == 0 {
+		c.fail("the consistency section is missing or empty")
 	}
 	if counts["unnamed"] > 0 {
 		c.fail("%d entries are not named published:, generated: or derived:", counts["unnamed"])
@@ -1228,264 +1264,38 @@ func entryKind(name string) string {
 	return "unnamed"
 }
 
-func equalProof(a, b tlog.RecordProof) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func linkedVersion() string {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "unknown"
-	}
-	for _, d := range bi.Deps {
-		if d.Path == modulePath {
-			if d.Replace != nil {
-				return d.Replace.Version
-			}
-			return d.Version
-		}
-	}
-	return "unknown"
-}
-
 const moduleID = modulePath + "@" + moduleVersion
 
-const usageText = `usage: go run . -fixtures <path> [-write] [-ours <path>]
-
-  -fixtures <path>  the fixture file, vectors/interop/x-mod-sumdb-tlog.json (required)
-  -write            regenerate the fixture from the upstream literals and tlog,
-                    write it to the -fixtures path, then check it
-  -ours <path>      also check the truestamp_merkle vectors/merkle.json with tlog
-
-From interop/go/x-mod-sumdb-tlog/ in the truestamp_merkle repository:
-
-  go run . -fixtures ../../../vectors/interop/x-mod-sumdb-tlog.json -ours ../../../vectors/merkle.json
-  go run . -fixtures ../../../vectors/interop/x-mod-sumdb-tlog.json -write
-`
-
-// maxFailLines caps the FAIL lines one phase prints.
-const maxFailLines = 50
-
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ours.Main(ours.Program{Name: "x-mod-sumdb-tlog", ID: moduleID, Fixtures: checkFixtures, Ours: checkOurs})
 }
 
-// failLine formats one FAIL line of a phase ("usage", "fixtures" or "ours").
-// A message never spans lines: any line break in it is escaped.
-func failLine(phase, msg string) string {
-	msg = strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(msg)
-	if phase == "usage" {
-		return "FAIL usage: " + msg
-	}
-	return "FAIL " + phase + " " + moduleID + ": " + msg
-}
-
-// guard runs one phase and turns a panic in it into one failure.
-func guard(phase func() (string, []string)) (okLine string, errs []string) {
-	defer func() {
-		if r := recover(); r != nil {
-			okLine, errs = "", []string{fmt.Sprintf("internal error: %v", r)}
-		}
-	}()
-	return phase()
-}
-
-// run parses the arguments, runs the phases, prints the result lines and
-// returns the exit status.
-func run(args []string, stdout, stderr io.Writer) (status int) {
-	current := "usage"
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintln(stdout, failLine(current, fmt.Sprintf("internal error: %v", r)))
-			status = 1
-		}
-	}()
-
-	var opts options
-	var help bool
-	_, errs := guard(func() (string, []string) {
-		var err error
-		opts, help, err = parseArgs(args)
-		if err != nil {
-			return "", []string{err.Error()}
-		}
-		return "", nil
-	})
-	if len(errs) > 0 {
-		fmt.Fprintln(stdout, failLine("usage", errs[0]))
-		return 1
-	}
-	if help {
-		fmt.Fprint(stderr, usageText)
-		return 0
-	}
-
-	report := func(phase, okLine string, errs []string) {
-		if len(errs) == 0 {
-			fmt.Fprintln(stdout, okLine)
-			return
-		}
-		status = 1
-		for i, e := range errs {
-			if i == maxFailLines {
-				fmt.Fprintln(stdout, failLine(phase, fmt.Sprintf("%d more failures not shown", len(errs)-maxFailLines)))
-				break
-			}
-			fmt.Fprintln(stdout, failLine(phase, e))
-		}
-	}
-
-	current = "fixtures"
-	okLine, errs := guard(func() (string, []string) { return checkFixture(opts.fixtures, opts.write) })
-	report(current, okLine, errs)
-	if opts.oursSet {
-		current = "ours"
-		okLine, errs := guard(func() (string, []string) { return checkOurs(opts.ours) })
-		report(current, okLine, errs)
-	}
-	return status
-}
-
-type options struct {
-	fixtures string
-	ours     string
-	oursSet  bool
-	write    bool
-}
-
-// pathFlag is a flag that takes a path: given at most once, never empty, and
-// never another flag, so "-ours -write" is a missing value, not a path.
-type pathFlag struct {
-	set bool
-	val string
-}
-
-func (f *pathFlag) String() string {
-	if f == nil {
-		return ""
-	}
-	return f.val
-}
-
-func (f *pathFlag) Set(s string) error {
-	switch {
-	case f.set:
-		return errors.New("the flag is given more than once")
-	case s == "":
-		return errors.New("the path is empty")
-	case strings.HasPrefix(s, "-"):
-		return errors.New("the path is missing (the next argument is a flag)")
-	}
-	f.set, f.val = true, s
-	return nil
-}
-
-// onceBool is a boolean flag that may be given at most once.
-type onceBool struct {
-	set, val bool
-}
-
-func (b *onceBool) IsBoolFlag() bool { return true }
-
-func (b *onceBool) String() string {
-	if b == nil {
-		return "false"
-	}
-	return strconv.FormatBool(b.val)
-}
-
-func (b *onceBool) Set(s string) error {
-	if b.set {
-		return errors.New("the flag is given more than once")
-	}
-	v, err := strconv.ParseBool(s)
-	if err != nil {
-		return errors.New("not true or false")
-	}
-	b.set, b.val = true, v
-	return nil
-}
-
-// parseArgs reads the command line. help is true for -h or -help; any other
-// problem is an error, reported as one "FAIL usage:" line.
-func parseArgs(args []string) (opts options, help bool, err error) {
-	fs := flag.NewFlagSet("x-mod-sumdb-tlog", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.Usage = func() {}
-	var fixtures, ours pathFlag
-	var write onceBool
-	fs.Var(&fixtures, "fixtures", "the fixture file (required)")
-	fs.Var(&ours, "ours", "the truestamp_merkle vectors/merkle.json")
-	fs.Var(&write, "write", "regenerate the fixture, then check it")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return opts, true, nil
-		}
-		return opts, false, err
-	}
-	if fs.NArg() != 0 {
-		return opts, false, fmt.Errorf("unexpected positional argument %q", fs.Arg(0))
-	}
-	if !fixtures.set {
-		return opts, false, errors.New("-fixtures <path> is required")
-	}
-	return options{fixtures: fixtures.val, ours: ours.val, oursSet: ours.set, write: write.val}, false, nil
-}
-
-// checkFixture regenerates the fixture (and writes it when write is set),
-// reads the file at path and checks it. It returns the OK line, or the
-// failures.
-func checkFixture(path string, write bool) (string, []string) {
-	if v := linkedVersion(); v != moduleVersion {
-		return "", []string{fmt.Sprintf("linked %s is %s, program expects %s", modulePath, v, moduleVersion)}
+// checkFixtures regenerates the fixture, writing it to path first with write, and
+// checks the file at path.
+func checkFixtures(path string, write bool) (string, []string) {
+	if err := ours.Linked(modulePath, moduleVersion); err != nil {
+		return "", []string{err.Error()}
 	}
 	gen, err := generate()
 	if err != nil {
 		return "", []string{"generate: " + err.Error()}
 	}
-	genBytes, err := encode(gen)
-	if err != nil {
-		return "", []string{"encode: " + err.Error()}
-	}
-	if write {
-		if err := os.WriteFile(path, genBytes, 0o644); err != nil {
-			return "", []string{"write: " + err.Error()}
-		}
-	}
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", []string{"read: " + err.Error()}
-	}
 	var f Fixture
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return "", []string{fmt.Sprintf("parse %s: %v", path, err)}
+	raw, problems := ours.ReadFixture(path, ours.Encode(gen), write, 0, &f)
+	if raw == nil {
+		return "", problems
 	}
-
 	c, counts := verify(&f)
 	extra := extraChecks(c, &f)
-	if !bytes.Equal(raw, genBytes) {
-		c.fail("%s is not byte-identical to the regeneration from upstream literals", path)
-	}
 	if bytes.ContainsRune(raw, '\u2014') {
 		c.fail("%s contains an em dash", path)
 	}
-	if len(c.errs) > 0 {
-		return "", c.errs
-	}
-	return fmt.Sprintf("OK fixtures %s: empty_root 1, hash_checks %d, trees %d, inclusion %d (valid %d, invalid %d; published %d, generated %d, of which %d edge cases), entries %d published + %d generated + %d derived, discrepancies %d, deviations %d, sumdb client lookups replayed with %d tlog checks, settling %d client cases valid and %d invalid, %s; fixture byte-identical to regeneration",
-		moduleID, counts["hash_checks"], counts["trees"], counts["inclusion_valid"]+counts["inclusion_invalid"], counts["inclusion_valid"], counts["inclusion_invalid"],
+	return fmt.Sprintf("empty_root 1, hash_checks %d, trees %d, inclusion %d (valid %d, invalid %d; published %d, generated %d, of which %d edge cases), consistency %d (valid %d, invalid %d; published %d, generated %d, of which %d edge cases; %d equal to their derivation from the fixture's trees), entries %d published + %d generated + %d derived, discrepancies %d, deviations %d, sumdb client lookups replayed with %d tlog checks, settling %d client inclusion cases valid and %d invalid and %d client consistency cases valid and %d invalid, %s; fixture byte-identical to regeneration",
+		counts["hash_checks"], counts["trees"], counts["inclusion_valid"]+counts["inclusion_invalid"], counts["inclusion_valid"], counts["inclusion_invalid"],
 		counts["inclusion_published"], counts["inclusion_generated"], counts["edge"],
+		counts["consistency_valid"]+counts["consistency_invalid"], counts["consistency_valid"], counts["consistency_invalid"],
+		counts["consistency_published"], counts["consistency_generated"], counts["consistency_edge"], counts["consistency_derived"],
 		counts["published"], counts["generated"], counts["derived"], len(f.Discrepancies), len(f.Deviations),
-		counts["client_replay_checks"], counts["client_valid"], counts["client_invalid"], extra), nil
+		counts["client_replay_checks"], counts["client_valid"], counts["client_invalid"],
+		counts["consistency_client_valid"], counts["consistency_client_invalid"], extra), append(problems, c.errs...)
 }

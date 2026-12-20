@@ -70,7 +70,7 @@ func (b *builder) rekor() {
 	b.expect(bytes.Equal(h.HashChildren(root1, cons), root2), "rekor root2 is not HashChildren(root1, consistency hash)")
 	goodLeaf := h.HashLeaf(good)
 	b.expect(bytes.Equal(goodLeaf, cons), "rekor 'valid inclusion' body does not hash to the TestConsistency hash")
-	b.expect(bytes.Equal(goodLeaf, refLeaf(good)), "rekor leaf hash disagrees with the RFC reference")
+	b.expect(bytes.Equal(goodLeaf, ref.Leaf(good)), "rekor leaf hash disagrees with the RFC reference")
 	badLeaf := h.HashLeaf(bad)
 	// root0 (line 70) is a placeholder used only as the old root of a size-0
 	// checkpoint in 'invalid consistency - empty log'; it is not an MTH, so it is

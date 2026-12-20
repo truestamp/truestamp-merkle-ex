@@ -23,7 +23,9 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 
+	"github.com/truestamp/truestamp-merkle-ex/interop/go/ours"
 	"golang.org/x/mod/sumdb/tlog"
 )
 
@@ -133,7 +135,7 @@ func edgeCases(seq []tlog.Hash) ([]Inclusion, []edgeMeta, error) {
 	// subtree's hash, computed with tlog.TreeHash.
 	for n := int64(2); n <= maxN; n++ {
 		b := bases[n]
-		k := splitPoint(n)
+		k := int64(ours.Split(uint64(n)))
 		for m := int64(0); m < n; m++ {
 			p := b.paths[m]
 			short := append(tlog.RecordProof{}, p[:len(p)-1]...)
@@ -180,7 +182,7 @@ func edgeCases(seq []tlog.Hash) ([]Inclusion, []edgeMeta, error) {
 				root := tlog.NodeHash(b.root, x)
 				extra := ""
 				nb := bases[n+1]
-				if root == nb.root && equalProof(long, nb.paths[m]) {
+				if root == nb.root && slices.Equal(long, nb.paths[m]) {
 					extra = fmt.Sprintf(" (equal to TreeHash(%d) and ProveRecord(%d, %d): the size %d proof with tree_size understated)", n+1, n+1, m, n+1)
 				}
 				add(edgeLongRight, n, m,
@@ -204,14 +206,4 @@ func edgeCases(seq []tlog.Hash) ([]Inclusion, []edgeMeta, error) {
 	add(edgeSizeZero, 0, 0, `leaf_index 0, leaf_hash RecordHash("leaf 0") with the TestTree tree_size 2 proof ProveRecord(2, 0) and root TreeHash(2), tree_size set to 0`,
 		seq[0], 0, 0, b2.paths[0], b2.root)
 	return out, meta, nil
-}
-
-// splitPoint is the k of RFC 9162 section 2.1.1: the largest power of two
-// strictly smaller than n (n >= 2).
-func splitPoint(n int64) int64 {
-	k := int64(1)
-	for k<<1 < n {
-		k <<= 1
-	}
-	return k
 }

@@ -10,3 +10,7 @@ require (
 	golang.org/x/net v0.59.0 // indirect
 	google.golang.org/protobuf v1.33.0 // indirect
 )
+
+require github.com/truestamp/truestamp-merkle-ex/interop/go/ours v0.0.0
+
+replace github.com/truestamp/truestamp-merkle-ex/interop/go/ours => ../ours

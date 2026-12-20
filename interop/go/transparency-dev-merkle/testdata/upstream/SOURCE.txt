@@ -1,0 +1,12 @@
+Copied byte for byte from github.com/transparency-dev/merkle at commit 29b90f24a06d
+(Go pseudo-version v0.0.3-0.20261202192759-29b90f24a06d, main branch, untagged; the
+version under test), directories testdata/inclusion/ (98 files) and
+testdata/consistency/ (98 files). License: Apache-2.0 (the upstream LICENSE is copied
+alongside as LICENSE).
+
+At this version proof/verify_test.go (TestVerifyInclusionProbes and
+TestVerifyConsistencyProbes) reads these files instead of the literal tables of v0.0.2.
+The program embeds them: the consistency files are the fixture's published consistency
+cases, and the inclusion files cross-check, one for one, the inclusion cases materialized
+from the v0.0.2 literals. testdata/subtreeinclusion/ and testdata/subtreeconsistency/
+(a subtree proof type outside RFC 9162) are not copied.
